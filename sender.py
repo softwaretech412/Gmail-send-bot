@@ -7,7 +7,7 @@ from datetime import date, timedelta
 import db
 
 API_URL = "https://api.sendgrid.com/v3/mail/send"
-MAX_RECIPIENTS = 5  # test-stage safety limit
+MAX_RECIPIENTS = 100  # most people one send or the bot can handle
 TRIAL_DAYS = 60  # length of SendGrid's free trial
 
 

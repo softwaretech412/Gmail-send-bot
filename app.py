@@ -1,4 +1,4 @@
-"""News Sender: a small desktop app that sends news through SendGrid.
+"""To Real Guys: a small desktop app that sends news through SendGrid.
 
 Run:  python app.py
 """
@@ -10,6 +10,7 @@ import threading
 import tkinter as tk
 from ctypes import wintypes
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from tkinter import messagebox, ttk
 
 import daily
@@ -17,6 +18,10 @@ import db
 import sender
 import stats
 import zones
+from filterbox import FilterBox
+
+APP_NAME = "To Real Guys"  # shown in the title bar and the popups
+ICON_FILE = Path(__file__).with_name("icon.ico")
 
 ACCOUNT_FIELDS = [
     ("from_email", "Verified sender email"),
@@ -66,6 +71,15 @@ def valid_email(text):
 
 
 # ---------- Window ----------
+
+def show_icon(window):
+    """Use the app's icon for this window and every window it opens."""
+    try:
+        window.iconbitmap(default=str(ICON_FILE))
+    except tk.TclError:
+        pass  # a missing icon file must not stop the app
+
+
 
 NO_ACCOUNT = "No account is on. Switch one on in the SendGrid accounts page."
 EVERYONE = "All subscribed people"
@@ -215,7 +229,7 @@ class DefaultsForm(ttk.Frame):
         self.body = tk.Text(self, height=9, wrap="word", font=("Segoe UI", 10), undo=True)
         self.body.grid(row=5, column=0, sticky="nsew", pady=(0, 8))
         ttk.Label(self, text="Default country (time zone)").grid(row=6, column=0, sticky="w")
-        self.country = ttk.Combobox(self, state="readonly", height=16, values=list(zones.COUNTRIES))
+        self.country = FilterBox(self, list(zones.COUNTRIES))
         self.country.grid(row=7, column=0, sticky="ew", pady=(0, 8))
         ttk.Label(self, text="Default times, every day").grid(row=8, column=0, sticky="w")
         self.times = TimesBox(self, allow_default=False)
@@ -250,10 +264,26 @@ class DefaultsForm(ttk.Frame):
         self.app.defaults_saved()
 
 
+def typed_date(text):
+    """A full date typed in the end date box becomes an option there."""
+    try:
+        return [daily.parse_end_date(text)]
+    except ValueError:
+        return []
+
+
+def short_list(emails, most=10):
+    """The first few emails, so a popup always fits on the screen."""
+    emails = list(emails)
+    more = len(emails) - most
+    return "\n".join(emails[:most]) + (f"\n...and {more} more" if more > 0 else "")
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("News Sender")
+        self.title(APP_NAME)
+        show_icon(self)
         scale = self.winfo_fpixels("1i") / 96  # match the Windows display scale
         self.geometry(f"{int(1010 * scale)}x{int(720 * scale)}")
         self.minsize(int(1010 * scale), int(680 * scale))
@@ -353,11 +383,11 @@ class App(tk.Tk):
         self.sender_label.grid(row=0, column=1, sticky="w", pady=4)
 
         ttk.Label(frame, text="Send to").grid(row=1, column=0, sticky="w", pady=4)
-        self.to_box = ttk.Combobox(frame, state="readonly", height=16)
+        self.to_box = FilterBox(frame)
         self.to_box.grid(row=1, column=1, sticky="ew", pady=4)
 
         ttk.Label(frame, text="Template").grid(row=2, column=0, sticky="w", pady=4)
-        self.template_box = ttk.Combobox(frame, state="readonly")
+        self.template_box = FilterBox(frame)
         self.template_box.grid(row=2, column=1, sticky="ew", pady=4)
         self.template_box.bind("<<ComboboxSelected>>", self.use_template)
 
@@ -432,7 +462,7 @@ class App(tk.Tk):
                 if chosen == EVERYONE else f"{chosen} already got this news.")
         if len(recipients) > sender.MAX_RECIPIENTS:
             return messagebox.showerror("Send news", f"This would go to {len(recipients)} people. "
-                                        f"The test limit is {sender.MAX_RECIPIENTS}.")
+                                        f"The limit is {sender.MAX_RECIPIENTS}.")
         left = self.left_today(account)
         if left is not None and len(recipients) > left:
             return messagebox.showerror("Send news", f"This would send {len(recipients)} emails, but "
@@ -441,7 +471,7 @@ class App(tk.Tk):
             "Send this news now?",
             f"From: {account['from_email']}\nSubject: {subject}\n"
             f"Skipped (already got it): {len(subscribed) - len(recipients)}\n\n"
-            f"To ({len(recipients)}):\n" + "\n".join(recipients), default="no",
+            f"To ({len(recipients)}):\n" + short_list(recipients), default="no",
         ):
             return
         self.start_sending(account, api_key, jobs)
@@ -501,9 +531,9 @@ class App(tk.Tk):
 
     def close(self):
         if self.busy:
-            return messagebox.showinfo("News Sender", "Please wait until sending is finished.")
+            return messagebox.showinfo(APP_NAME, "Please wait until sending is finished.")
         if self.defaults and self.bot_on and self.count_active() and not messagebox.askyesno(
-                "News Sender", "Daily messages are only sent while this app is open. Close anyway?",
+                APP_NAME, "Daily messages are only sent while this app is open. Close anyway?",
                 default="no"):
             return
         self.destroy()
@@ -635,11 +665,11 @@ class App(tk.Tk):
             box.columnconfigure(column, weight=1, uniform="person")
             ttk.Label(box, text=title).grid(row=row, column=column, sticky="w")
             if field in ("template", "country"):
-                entry = ttk.Combobox(box, state="readonly", height=16)
+                entry = FilterBox(box)
             elif field == "times":
                 entry = TimesBox(box, allow_default=True)
             elif field == "end_date":
-                entry = ttk.Combobox(box, values=list(daily.END_DATES), height=16)
+                entry = FilterBox(box, list(daily.END_DATES), typed_date, "Nothing found. You can type a full date, like 2026-12-31")
                 entry.bind("<<ComboboxSelected>>", self.pick_end_date)
             else:
                 entry = ttk.Entry(box)
@@ -659,6 +689,8 @@ class App(tk.Tk):
         """Turn a choice like "A week" into its date."""
         box = self.person_form["end_date"]
         country = self.person_form["country"].get()
+        if box.get() not in daily.END_DATES:
+            return  # a typed date
         box.set(daily.end_date_for(box.get(), self.defaults["country"] if country in ("", daily.DEFAULT) else country))
 
     def full(self, person):
@@ -686,7 +718,7 @@ class App(tk.Tk):
     def change_people(self, change, *data):
         """Save a change to recipients, then show it."""
         if self.busy:
-            messagebox.showinfo("News Sender", "Please wait until sending is finished.")
+            messagebox.showinfo(APP_NAME, "Please wait until sending is finished.")
             return False
         try:
             change(*data)
@@ -879,7 +911,7 @@ class App(tk.Tk):
             return NO_ACCOUNT
         count = self.count_active()
         if count > sender.MAX_RECIPIENTS:
-            return f"{count} people have daily messages. The test limit is {sender.MAX_RECIPIENTS}."
+            return f"{count} people have daily messages. The limit is {sender.MAX_RECIPIENTS}."
         return sender.why_not_usable(account)
 
     def stop_daily(self, reason):
@@ -1289,9 +1321,10 @@ def show_open_copy():
     user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
     root = tk.Tk()
     root.withdraw()
-    messagebox.showinfo("News Sender", "News Sender is already open. You can only open it once.")
+    show_icon(root)
+    messagebox.showinfo(APP_NAME, f"{APP_NAME} is already open. You can only open it once.")
     root.destroy()
-    window = user32.FindWindowW("TkTopLevel", "News Sender")
+    window = user32.FindWindowW("TkTopLevel", APP_NAME)
     if window:
         if user32.IsIconic(window):
             user32.ShowWindow(window, 9)  # restore it if it was minimized
@@ -1300,6 +1333,8 @@ def show_open_copy():
 
 if __name__ == "__main__":
     ctypes.windll.shcore.SetProcessDpiAwareness(1)  # sharp text on high-DPI screens
+    # Without its own id, the taskbar groups this app under Python and shows Python's icon
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(ctypes.c_wchar_p("ToRealGuys.App"))
     single_copy = claim_single_copy()
     if single_copy:
         App().mainloop()
