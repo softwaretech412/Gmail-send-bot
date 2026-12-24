@@ -2,8 +2,10 @@
 import hashlib
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
+
+import zones
 
 DB_FILE = Path(__file__).resolve().parent / "news.db"
 
@@ -22,7 +24,31 @@ CREATE TABLE IF NOT EXISTS accounts (
 CREATE TABLE IF NOT EXISTS recipients (
     email TEXT PRIMARY KEY,
     name TEXT NOT NULL DEFAULT '',
-    subscribed INTEGER NOT NULL CHECK (subscribed IN (0, 1))
+    subscribed INTEGER NOT NULL CHECK (subscribed IN (0, 1)),
+    template TEXT NOT NULL DEFAULT '',
+    country TEXT NOT NULL DEFAULT '',
+    times TEXT NOT NULL DEFAULT '',
+    end_date TEXT NOT NULL DEFAULT '',
+    changed_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE IF NOT EXISTS daily_sent (
+    email TEXT NOT NULL,
+    day TEXT NOT NULL,
+    time TEXT NOT NULL,
+    news_id TEXT NOT NULL,
+    from_email TEXT NOT NULL,
+    result TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (email, day, time)
+);
+CREATE TABLE IF NOT EXISTS settings (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS templates (
+    name TEXT PRIMARY KEY,
+    subject TEXT NOT NULL,
+    body TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS news (
     id TEXT PRIMARY KEY,
@@ -58,15 +84,28 @@ def setup():
     with connect() as c:
         c.executescript(SCHEMA)
         # Databases made by an earlier version don't have these columns yet
-        have = {row["name"] for row in c.execute("PRAGMA table_info(accounts)")}
-        for column, kind in (("created_on", "TEXT NOT NULL DEFAULT ''"), ("paid", "INTEGER NOT NULL DEFAULT 0"),
-                             ("enabled", "INTEGER NOT NULL DEFAULT 1")):
-            if column not in have:
-                c.execute(f"ALTER TABLE accounts ADD COLUMN {column} {kind}")
+        for table, column, kind in (
+                ("accounts", "created_on", "TEXT NOT NULL DEFAULT ''"),
+                ("accounts", "paid", "INTEGER NOT NULL DEFAULT 0"),
+                ("accounts", "enabled", "INTEGER NOT NULL DEFAULT 1"),
+                ("accounts", "monthly_limit", "INTEGER NOT NULL DEFAULT 0"),
+                ("sent", "account", "TEXT NOT NULL DEFAULT ''"),
+                ("daily_sent", "account", "TEXT NOT NULL DEFAULT ''"),
+                ("recipients", "template", "TEXT NOT NULL DEFAULT ''"),
+                ("recipients", "country", "TEXT NOT NULL DEFAULT ''"),
+                ("recipients", "times", "TEXT NOT NULL DEFAULT ''"),
+                ("recipients", "end_date", "TEXT NOT NULL DEFAULT ''"),
+                ("recipients", "changed_at", "TEXT NOT NULL DEFAULT ''")):
+            if column not in {row["name"] for row in c.execute(f"PRAGMA table_info({table})")}:
+                c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
 
 
 def now():
     return datetime.now().isoformat(timespec="seconds")
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
 # ----- Accounts -----
@@ -81,15 +120,22 @@ def save_account(old_name, account):
     with connect() as c:
         if old_name:
             c.execute("DELETE FROM accounts WHERE name = ?", (old_name,))
+            for table in ("sent", "daily_sent"):  # the history follows a new name
+                c.execute(f"UPDATE {table} SET account = ? WHERE account = ?", (account["name"], old_name))
         c.execute(
             "INSERT INTO accounts (name, encrypted_key, from_email, company_name, company_address, "
-            "unsubscribe_email, created_on, paid, enabled) VALUES (:name, :encrypted_key, :from_email, "
-            ":company_name, :company_address, :unsubscribe_email, :created_on, :paid, :enabled)", account)
+            "unsubscribe_email, created_on, paid, monthly_limit, enabled) VALUES (:name, :encrypted_key, :from_email, "
+            ":company_name, :company_address, :unsubscribe_email, :created_on, :paid, "
+            ":monthly_limit, :enabled)", account)
 
 
 def set_enabled(name, enabled):
+    """Only one account is on at a time, so turning one on turns the others off."""
     with connect() as c:
-        c.execute("UPDATE accounts SET enabled = ? WHERE name = ?", (int(enabled), name))
+        if enabled:
+            c.execute("UPDATE accounts SET enabled = (name = ?)", (name,))
+        else:
+            c.execute("UPDATE accounts SET enabled = 0 WHERE name = ?", (name,))
 
 
 def delete_accounts(names):
@@ -101,26 +147,95 @@ def delete_accounts(names):
 
 def get_people():
     with connect() as c:
-        return {row["email"]: {"name": row["name"], "subscribed": bool(row["subscribed"])}
+        return {row["email"]: {**dict(row), "subscribed": bool(row["subscribed"])}
                 for row in c.execute("SELECT * FROM recipients ORDER BY email")}
 
 
-def subscribe(people):
-    """people is {email: name}. An empty name keeps the name already saved."""
+def save_people(people):
+    """people is {current email, or None for a new person: all their values}."""
     with connect() as c:
-        c.executemany(
-            "INSERT INTO recipients VALUES (?, ?, 1) ON CONFLICT(email) DO UPDATE SET subscribed = 1, "
-            "name = CASE WHEN excluded.name = '' THEN name ELSE excluded.name END", people.items())
+        for old_email, person in people.items():
+            values = {**person, "old": old_email, "changed": utc_now()}
+            if old_email:
+                c.execute("UPDATE recipients SET email = :email, name = :name, template = :template, "
+                          "country = :country, times = :times, end_date = :end_date, changed_at = :changed "
+                          "WHERE email = :old", values)
+            else:
+                c.execute("INSERT INTO recipients (email, name, subscribed, template, country, times, end_date, "
+                          "changed_at) VALUES (:email, :name, 1, :template, :country, :times, :end_date, :changed)",
+                          values)
 
 
-def unsubscribe(emails):
+def set_subscribed(emails, subscribed):
     with connect() as c:
-        c.executemany("UPDATE recipients SET subscribed = 0 WHERE email = ?", [(e,) for e in emails])
+        c.executemany("UPDATE recipients SET subscribed = ?, changed_at = ? WHERE email = ?",
+                      [(int(subscribed), utc_now(), e) for e in emails])
 
 
 def delete_people(emails):
     with connect() as c:
         c.executemany("DELETE FROM recipients WHERE email = ?", [(e,) for e in emails])
+
+
+# ----- Default template and times: must exist before the app can be used -----
+
+DEFAULT_TEMPLATE = "Default"
+
+
+def get_defaults():
+    """{subject, body, times, country, changed_at}, or None if they were never set."""
+    with connect() as c:
+        saved = {row["name"]: row["value"] for row in c.execute("SELECT * FROM settings")}
+        template = c.execute("SELECT * FROM templates WHERE name = ?", (DEFAULT_TEMPLATE,)).fetchone()
+    if not template or not saved.get("default_times"):
+        return None
+    return {"subject": template["subject"], "body": template["body"], "times": saved["default_times"],
+            "country": saved.get("default_country") or zones.DEFAULT,  # older versions didn't ask for it
+            "changed_at": saved["defaults_changed_at"]}
+
+
+def save_defaults(subject, body, times, country):
+    with connect() as c:
+        c.execute("INSERT OR REPLACE INTO templates VALUES (?, ?, ?)", (DEFAULT_TEMPLATE, subject, body))
+        c.executemany("INSERT OR REPLACE INTO settings VALUES (?, ?)",
+                      [("default_times", times), ("default_country", country),
+                       ("defaults_changed_at", utc_now())])
+
+
+def get_bot():
+    """(is it on, when it was last started). It is on until the user stops it."""
+    with connect() as c:
+        saved = {row["name"]: row["value"] for row in c.execute("SELECT * FROM settings")}
+    return saved.get("bot") != "off", saved.get("bot_started_at", "")
+
+
+def set_bot(on):
+    with connect() as c:
+        c.execute("INSERT OR REPLACE INTO settings VALUES ('bot', ?)", ("on" if on else "off",))
+        if on:
+            c.execute("INSERT OR REPLACE INTO settings VALUES ('bot_started_at', ?)", (utc_now(),))
+
+
+# ----- Message templates -----
+
+def get_templates():
+    with connect() as c:
+        return {row["name"]: dict(row) for row in c.execute("SELECT * FROM templates ORDER BY name")}
+
+
+def save_template(old_name, template):
+    """Add a template, or replace the one called old_name."""
+    with connect() as c:
+        if old_name:
+            c.execute("DELETE FROM templates WHERE name = ?", (old_name,))
+            c.execute("UPDATE recipients SET template = ? WHERE template = ?", (template["name"], old_name))
+        c.execute("INSERT INTO templates VALUES (:name, :subject, :body)", template)
+
+
+def delete_templates(names):
+    with connect() as c:
+        c.executemany("DELETE FROM templates WHERE name = ?", [(n,) for n in names])
+        c.executemany("UPDATE recipients SET template = '' WHERE template = ?", [(n,) for n in names])
 
 
 # ----- News and sending history -----
@@ -141,7 +256,55 @@ def who_got(news_id):
         return {row["email"] for row in c.execute("SELECT email FROM sent WHERE news_id = ?", (news_id,))}
 
 
-def record_sent(news_id, email, from_email, when):
+def record_sent(news_id, email, account):
     with connect() as c:
-        c.execute("INSERT INTO sent VALUES (?, ?, ?, ?, ?)",
-                  (news_id, email, from_email, now(), when.isoformat() if when else None))
+        c.execute("INSERT INTO sent (news_id, email, from_email, accepted_at, account) VALUES (?, ?, ?, ?, ?)",
+                  (news_id, email, account["from_email"], now(), account["name"]))
+
+
+# ----- Daily messages: one row for each person, day and time -----
+
+def daily_done():
+    with connect() as c:
+        return {(r["email"], r["day"], r["time"]) for r in c.execute("SELECT email, day, time FROM daily_sent")}
+
+
+def claim_daily(email, day, time, news_id, account):
+    """Written before sending, so a crash can never send the same message twice."""
+    with connect() as c:
+        c.execute("INSERT INTO daily_sent (email, day, time, news_id, from_email, result, updated_at, account) "
+                  "VALUES (?, ?, ?, ?, ?, 'sending', ?, ?)",
+                  (email, day, time, news_id, account["from_email"], now(), account["name"]))
+
+
+def finish_daily(email, day, time, result):
+    with connect() as c:
+        c.execute("UPDATE daily_sent SET result = ?, updated_at = ? WHERE email = ? AND day = ? AND time = ?",
+                  (result, now(), email, day, time))
+
+
+def release_daily(email, day, time):
+    """SendGrid refused it, so it may be tried again."""
+    with connect() as c:
+        c.execute("DELETE FROM daily_sent WHERE email = ? AND day = ? AND time = ?", (email, day, time))
+
+
+# ----- Numbers for the Analyze page -----
+
+def sent_rows():
+    """[(account name, email, moment on this PC's clock)] for every email SendGrid accepted.
+
+    The moment is in the future for one-time news that SendGrid still holds.
+    """
+    with connect() as c:
+        return [(r["account"] or "(unknown account)", r["email"], datetime.fromisoformat(r["moment"]))
+                for r in c.execute(
+                    "SELECT account, email, COALESCE(scheduled_for, accepted_at) AS moment FROM sent UNION ALL "
+                    "SELECT account, email, updated_at FROM daily_sent WHERE result = 'accepted'")]
+
+
+def problems_per_person():
+    """{email: daily messages that failed or whose result is unknown}"""
+    with connect() as c:
+        return {r["email"]: r["n"] for r in c.execute(
+            "SELECT email, COUNT(*) AS n FROM daily_sent WHERE result NOT IN ('accepted', 'sending') GROUP BY email")}
