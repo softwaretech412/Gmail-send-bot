@@ -5,7 +5,6 @@ from datetime import date, datetime, timedelta, timezone
 import zones
 
 GRACE = timedelta(minutes=10)  # a message this late is still sent; later than that it is skipped
-MAX_TIMES = 5  # times per day for one person
 CLOCKS = ["00:00", "03:00", "06:00", "07:00", "09:00", "12:00", "13:00", "14:00", "15:00", "18:00", "20:00",
           "21:00", "24:00"]
 DEFAULT = "Default"  # shown when a person uses the default template or times
@@ -48,7 +47,7 @@ def with_defaults(person, defaults):
 
 
 def parse_times(text):
-    """'18:00, 9:30' -> ['09:30', '18:00']. Raises ValueError with a message to show."""
+    """'9:30' -> ['09:30'], and '' -> []. Raises ValueError with a message to show."""
     times = set()
     for part in text.replace(",", " ").replace(";", " ").split():
         if part == "24:00":  # midnight at the end of the day
@@ -57,11 +56,11 @@ def parse_times(text):
         try:
             times.add(datetime.strptime(part, "%H:%M").strftime("%H:%M"))
         except ValueError:
-            raise ValueError("Write times like this: 09:00, 13:30, 18:00") from None
+            raise ValueError("Write the time like this: 08:30") from None
     if "00:00" in times:
         times.discard("24:00")  # every day, these two are the same moment
-    if len(times) > MAX_TIMES:
-        raise ValueError(f"Use at most {MAX_TIMES} times a day.")
+    if len(times) > 1:
+        raise ValueError("Choose only one time.")
     return sorted(times)
 
 

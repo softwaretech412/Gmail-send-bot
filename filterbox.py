@@ -20,10 +20,12 @@ class FilterBox(ttk.Combobox):
     Windows' own list can't do that, so this shows its own.
     """
 
-    def __init__(self, parent, values=(), extra=None, nothing=NOTHING):
-        """extra(typed) can return more options for what was typed. nothing is shown when no option fits."""
+    def __init__(self, parent, values=(), extra=None, nothing=NOTHING, notes=None):
+        """extra(typed) can return more options for what was typed. nothing is shown when no option fits.
+        notes() can return {option: text to show at its right}, and is asked each time the list opens."""
         super().__init__(parent, values=list(values), state="readonly")
-        self.extra, self.nothing = extra, nothing
+        self.extra, self.nothing, self.notes = extra, nothing, notes
+        self.shown_notes = {}
         self.is_open = False
         self.keys = ""  # what was typed since the list opened
         self.popup = tk.Toplevel(self)
@@ -32,9 +34,12 @@ class FilterBox(ttk.Combobox):
         self.popup.overrideredirect(True)
         self.popup.attributes("-topmost", True)
         self.hint = tk.Label(self.popup, anchor="w", fg="#0067c0", bg="#f0f0f0")
-        self.list = tk.Listbox(self.popup, activestyle="none", exportselection=False, takefocus=0, relief="solid",
-                               borderwidth=1, highlightthickness=0, font="TkDefaultFont")
-        self.scroll = ttk.Scrollbar(self.popup, command=self.list.yview, takefocus=0)
+        look = dict(activestyle="none", exportselection=False, takefocus=0, relief="flat", borderwidth=0,
+                    highlightthickness=0, font="TkDefaultFont")
+        self.popup.config(borderwidth=1, relief="solid")
+        self.list = tk.Listbox(self.popup, **look)
+        self.side = tk.Listbox(self.popup, justify="right", **look)  # the notes, row by row next to the list
+        self.scroll = ttk.Scrollbar(self.popup, command=self.scroll_to, takefocus=0)
         self.list.config(yscrollcommand=self.scroll.set)
         self.list.pack(side="left", fill="both", expand=True)
 
@@ -47,10 +52,12 @@ class FilterBox(ttk.Combobox):
         self.bind("<MouseWheel>", self.wheel)
         self.bind("<FocusOut>", lambda _event: self.close())
         self.bind("<Unmap>", lambda _event: self.close())
-        self.list.bind("<Button-1>", lambda _event: "break")  # the keyboard stays in the box
-        self.list.bind("<B1-Motion>", lambda _event: "break")
-        self.list.bind("<Motion>", lambda event: self.highlight(self.list.nearest(event.y)))
-        self.list.bind("<ButtonRelease-1>", self.click_list)
+        for part in (self.list, self.side):
+            part.bind("<Button-1>", lambda _event: "break")  # the keyboard stays in the box
+            part.bind("<B1-Motion>", lambda _event: "break")
+            part.bind("<Motion>", lambda event: self.highlight(self.list.nearest(event.y)))
+            part.bind("<ButtonRelease-1>", self.click_list)
+            part.bind("<MouseWheel>", self.wheel)
         window = self.winfo_toplevel()
         window.bind("<Button-1>", self.click_elsewhere, add="+")
         window.bind("<Configure>", self.window_moved, add="+")
@@ -73,6 +80,16 @@ class FilterBox(ttk.Combobox):
         self.list.delete(0, "end")
         self.list.insert("end", *(self.found or [self.nothing]))
         self.list.config(fg="black" if self.found else "#888888", height=min(ROWS, len(self.found) or 1))
+        if not self.is_open:
+            self.shown_notes = self.notes() if self.notes else {}
+        if self.shown_notes:
+            texts = [self.shown_notes.get(value, "") for value in self.found]
+            self.side.delete(0, "end")
+            self.side.insert("end", *texts)
+            self.side.config(height=self.list.cget("height"), width=max(map(len, self.shown_notes.values())) + 2)
+            self.side.pack(side="right", fill="y", before=self.list)
+        else:
+            self.side.pack_forget()
         self.highlight(self.found.index(self.get()) if self.get() in self.found else 0)
         if keys:
             self.hint.config(text=f"Filter: {keys}")
@@ -80,7 +97,7 @@ class FilterBox(ttk.Combobox):
         else:
             self.hint.pack_forget()
         if len(self.found) > ROWS:
-            self.scroll.pack(side="right", fill="y", before=self.list)
+            self.scroll.pack(side="right", fill="y", before=self.side if self.shown_notes else self.list)
         else:
             self.scroll.pack_forget()
         self.popup.update_idletasks()
@@ -100,10 +117,15 @@ class FilterBox(ttk.Combobox):
             self.popup.withdraw()
 
     def highlight(self, index):
-        self.list.selection_clear(0, "end")
-        if self.found:
-            self.list.selection_set(index)
-            self.list.see(index)
+        for part in (self.list, self.side):
+            part.selection_clear(0, "end")
+            if self.found:
+                part.selection_set(index)
+                part.see(index)
+
+    def scroll_to(self, *where):
+        self.list.yview(*where)
+        self.side.yview(*where)
 
     # ----- Keyboard and mouse -----
 
@@ -134,7 +156,7 @@ class FilterBox(ttk.Combobox):
     def wheel(self, event):
         """Scroll the open list. The wheel never changes the choice."""
         if self.is_open:
-            self.list.yview_scroll(-1 if event.delta > 0 else 1, "units")
+            self.scroll_to("scroll", -1 if event.delta > 0 else 1, "units")
         return "break"
 
     def click(self, _event):

@@ -7,7 +7,7 @@ from datetime import date, timedelta
 import db
 
 API_URL = "https://api.sendgrid.com/v3/mail/send"
-MAX_RECIPIENTS = 100  # most people one send or the bot can handle
+PEOPLE_PER_ACCOUNT = 100  # most recipients that can be linked to one account
 TRIAL_DAYS = 60  # length of SendGrid's free trial
 
 

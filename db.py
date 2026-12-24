@@ -98,6 +98,13 @@ def setup():
                 ("recipients", "changed_at", "TEXT NOT NULL DEFAULT ''")):
             if column not in {row["name"] for row in c.execute(f"PRAGMA table_info({table})")}:
                 c.execute(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        if "account" not in {row["name"] for row in c.execute("PRAGMA table_info(recipients)")}:
+            c.execute("ALTER TABLE recipients ADD COLUMN account TEXT NOT NULL DEFAULT ''")
+            # Until now everyone got their messages from the one account that was on
+            c.execute("UPDATE recipients SET account = COALESCE((SELECT name FROM accounts WHERE enabled = 1 LIMIT 1), '')")
+        # Earlier versions allowed several times a day ("09:00, 18:00"). Now the first one counts
+        c.execute("UPDATE recipients SET times = substr(times, 1, 5) WHERE length(times) > 5")
+        c.execute("UPDATE settings SET value = substr(value, 1, 5) WHERE name = 'default_times' AND length(value) > 5")
 
 
 def now():
@@ -120,7 +127,7 @@ def save_account(old_name, account):
     with connect() as c:
         if old_name:
             c.execute("DELETE FROM accounts WHERE name = ?", (old_name,))
-            for table in ("sent", "daily_sent"):  # the history follows a new name
+            for table in ("sent", "daily_sent", "recipients"):  # they follow a new name
                 c.execute(f"UPDATE {table} SET account = ? WHERE account = ?", (account["name"], old_name))
         c.execute(
             "INSERT INTO accounts (name, encrypted_key, from_email, company_name, company_address, "
@@ -130,10 +137,11 @@ def save_account(old_name, account):
 
 
 def set_enabled(name, enabled):
-    """Only one account is on at a time, so turning one on turns the others off."""
+    """Each company has one account on at a time, so turning one on turns that company's others off."""
     with connect() as c:
         if enabled:
-            c.execute("UPDATE accounts SET enabled = (name = ?)", (name,))
+            c.execute("UPDATE accounts SET enabled = (name = :name) WHERE lower(trim(company_name)) = "
+                      "(SELECT lower(trim(company_name)) FROM accounts WHERE name = :name)", {"name": name})
         else:
             c.execute("UPDATE accounts SET enabled = 0 WHERE name = ?", (name,))
 
@@ -141,6 +149,7 @@ def set_enabled(name, enabled):
 def delete_accounts(names):
     with connect() as c:
         c.executemany("DELETE FROM accounts WHERE name = ?", [(n,) for n in names])
+        c.executemany("UPDATE recipients SET account = '' WHERE account = ?", [(n,) for n in names])
 
 
 # ----- Recipients -----
@@ -155,14 +164,14 @@ def save_people(people):
     """people is {current email, or None for a new person: all their values}."""
     with connect() as c:
         for old_email, person in people.items():
-            values = {**person, "old": old_email, "changed": utc_now()}
+            values = {"account": "", **person, "old": old_email, "changed": utc_now()}
             if old_email:
-                c.execute("UPDATE recipients SET email = :email, name = :name, template = :template, "
+                c.execute("UPDATE recipients SET email = :email, name = :name, account = :account, template = :template, "
                           "country = :country, times = :times, end_date = :end_date, changed_at = :changed "
                           "WHERE email = :old", values)
             else:
-                c.execute("INSERT INTO recipients (email, name, subscribed, template, country, times, end_date, "
-                          "changed_at) VALUES (:email, :name, 1, :template, :country, :times, :end_date, :changed)",
+                c.execute("INSERT INTO recipients (email, name, subscribed, account, template, country, times, end_date, "
+                          "changed_at) VALUES (:email, :name, 1, :account, :template, :country, :times, :end_date, :changed)",
                           values)
 
 

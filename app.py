@@ -83,6 +83,7 @@ def show_icon(window):
 
 NO_ACCOUNT = "No account is on. Switch one on in the SendGrid accounts page."
 EVERYONE = "All subscribed people"
+ALL_ACCOUNTS = "All accounts (each person gets it from their own account)"
 BOT_OFF = "The bot is stopped. Click \"Start bot\" on the Send news page."
 ON, OFF = "\u2500\u25cf On", "\u25cb\u2500 Off"
 
@@ -105,6 +106,7 @@ class TickList(ttk.Treeview):
             self.column(column, width=int(width * scale), stretch=is_text, anchor=anchor)
         self.tag_configure("off", foreground="#888888")
         self.tag_configure("expired", foreground="#c62828")
+        self.tag_configure("paused", foreground="#b26a00")
         if on_open:
             self.bind("<<TreeviewSelect>>", on_open)
         self.bind("<Button-1>", self.click)
@@ -154,65 +156,8 @@ def error_label(parent):
     return tk.Label(parent, fg="#c62828", font=("Segoe UI", 8), anchor="w", pady=0)
 
 
-class TimesBox(ttk.Frame):
-    """A box for daily times, with a button to choose several from a list."""
-
-    def __init__(self, parent, allow_default):
-        super().__init__(parent)
-        self.columnconfigure(0, weight=1)
-        self.allow_default = allow_default
-        self.entry = ttk.Entry(self)
-        self.entry.grid(row=0, column=0, sticky="ew")
-        ttk.Button(self, text="Choose...", command=self.choose).grid(row=0, column=1, padx=(4, 0))
-
-    def get(self):
-        return self.entry.get().strip()
-
-    def set(self, text):
-        self.entry.delete(0, "end")
-        self.entry.insert(0, text)
-
-    def choose(self):
-        try:
-            chosen = set(daily.parse_times("" if self.get() == daily.DEFAULT else self.get()))
-        except ValueError:
-            chosen = set()
-        self.window = window = tk.Toplevel(self)
-        window.title("Choose times")
-        window.transient(self.winfo_toplevel())
-        window.resizable(False, False)
-        self.checks = {}
-        for i, clock in enumerate(sorted(chosen | set(daily.CLOCKS))):
-            self.checks[clock] = tk.BooleanVar(window, clock in chosen)
-            ttk.Checkbutton(window, text=clock, variable=self.checks[clock]).grid(
-                row=i // 5, column=i % 5, padx=10, pady=6)
-        self.problem = error_label(window)
-        self.problem.grid(row=10, column=0, columnspan=5, sticky="w", padx=10)
-        row = ttk.Frame(window)
-        row.grid(row=11, column=0, columnspan=5, sticky="w", padx=10, pady=(0, 10))
-        ttk.Button(row, text="OK", command=self.accept).pack(side="left")
-        if self.allow_default:
-            ttk.Button(row, text="Use default times", command=lambda: self.finish(daily.DEFAULT)).pack(
-                side="left", padx=8)
-        window.geometry(f"+{self.winfo_rootx()}+{max(0, self.winfo_rooty() - 220)}")
-        window.grab_set()
-
-    def accept(self):
-        try:
-            times = daily.parse_times(" ".join(clock for clock, on in self.checks.items() if on.get()))
-        except ValueError as error:
-            return self.problem.config(text=str(error))
-        if not times:
-            return self.problem.config(text="Choose at least one time.")
-        self.finish(", ".join(times))
-
-    def finish(self, text):
-        self.set(text)
-        self.window.destroy()
-
-
 class DefaultsForm(ttk.Frame):
-    """The default message and times: the first-time setup page, and later the Settings page."""
+    """The default message and time: the first-time setup page, and later the Settings page."""
 
     def __init__(self, parent, app, title, button):
         super().__init__(parent, padding=12)
@@ -220,7 +165,7 @@ class DefaultsForm(ttk.Frame):
         self.columnconfigure(0, weight=1)
         self.rowconfigure(5, weight=1)
         ttk.Label(self, text=title, font=("Segoe UI", 14)).grid(row=0, column=0, sticky="w")
-        ttk.Label(self, text="People without their own template, times or country get these.").grid(
+        ttk.Label(self, text="People without their own template, time or country get these.").grid(
             row=1, column=0, sticky="w", pady=(4, 12))
         ttk.Label(self, text="Default subject").grid(row=2, column=0, sticky="w")
         self.subject = ttk.Entry(self)
@@ -231,8 +176,8 @@ class DefaultsForm(ttk.Frame):
         ttk.Label(self, text="Default country (time zone)").grid(row=6, column=0, sticky="w")
         self.country = FilterBox(self, list(zones.COUNTRIES))
         self.country.grid(row=7, column=0, sticky="ew", pady=(0, 8))
-        ttk.Label(self, text="Default times, every day").grid(row=8, column=0, sticky="w")
-        self.times = TimesBox(self, allow_default=False)
+        ttk.Label(self, text="Default time, every day").grid(row=8, column=0, sticky="w")
+        self.times = time_box(self, daily.CLOCKS)
         self.times.grid(row=9, column=0, sticky="ew")
         self.problem = error_label(self)
         self.problem.grid(row=10, column=0, sticky="w")
@@ -255,7 +200,7 @@ class DefaultsForm(ttk.Frame):
             times = ", ".join(daily.parse_times(self.times.get()))
             country = self.country.get()
             if not subject or not body or not country or not times:
-                raise ValueError("Fill in the subject, the message, the country and at least one time.")
+                raise ValueError("Fill in the subject, the message, the country and the time.")
             if self.app.busy:
                 raise ValueError("Please wait until sending is finished.")
             db.save_defaults(subject, body, times, country)
@@ -270,6 +215,19 @@ def typed_date(text):
         return [daily.parse_end_date(text)]
     except ValueError:
         return []
+
+
+def typed_time(text):
+    """A full time typed in a time box becomes an option there."""
+    try:
+        times = daily.parse_times(text) if len(text.partition(":")[2]) == 2 else []
+    except ValueError:
+        return []
+    return [clock for clock in times if clock not in daily.CLOCKS]
+
+
+def time_box(parent, choices):
+    return FilterBox(parent, choices, typed_time, "Nothing found. You can type a full time, like 08:30")
 
 
 def short_list(emails, most=10):
@@ -293,7 +251,9 @@ class App(tk.Tk):
         self.messages = queue.Queue()
         self.busy = False
         self.bot_on, self.bot_started = db.get_bot()
-        self.limit_note = ""  # why the bot waits, when the account used all its emails
+        self.accounts, self.people = {}, {}
+        self.limit_notes = {}  # {account name: why it waits}, when it used all its emails
+        self.stopped = {}  # {account name: reason}, after a problem with that account
         self.refused = {}  # {account name: when to try again, after SendGrid said its limit is used}
         self.daily_paused = False  # after a problem, until an account or person changes, or Start bot
 
@@ -329,6 +289,8 @@ class App(tk.Tk):
 
     def reset_send(self):
         """The results stay: they are the only place that shows what was sent."""
+        self.send_from = next(iter(self.accounts)) if len(self.accounts) == 1 else None
+        self.show_send_from()
         self.to_box.set(EVERYONE)
         self.template_box.set("")
         self.subject.delete(0, "end")
@@ -340,6 +302,8 @@ class App(tk.Tk):
         self.clear_template()
 
     def reset_people(self):
+        self.group = None
+        self.show_people()
         self.people_list.yview_moveto(0)
         self.clear_person()
 
@@ -379,8 +343,10 @@ class App(tk.Tk):
         frame.rowconfigure(7, weight=1)
 
         ttk.Label(frame, text="Send from").grid(row=0, column=0, sticky="w", pady=4)
-        self.sender_label = ttk.Label(frame)
-        self.sender_label.grid(row=0, column=1, sticky="w", pady=4)
+        self.send_from = None  # the account chosen here, or None for all accounts
+        self.from_box = FilterBox(frame, notes=self.left_notes)
+        self.from_box.grid(row=0, column=1, sticky="ew", pady=4)
+        self.from_box.bind("<<ComboboxSelected>>", self.pick_send_from)
 
         ttk.Label(frame, text="Send to").grid(row=1, column=0, sticky="w", pady=4)
         self.to_box = FilterBox(frame)
@@ -430,77 +396,125 @@ class App(tk.Tk):
         self.body.delete("1.0", "end")
         self.body.insert("1.0", template["body"])
 
+    def show_send_from(self):
+        """List the accounts and the people of the chosen one, and keep both choices if they still exist."""
+        self.from_choices = {ALL_ACCOUNTS: None}
+        for name, account in self.accounts.items():
+            state = "" if self.state(name) == "on" else f", {self.state(name)}"
+            self.from_choices[f"{name}  ({account['from_email']}{state})"] = name
+        lost = self.send_from not in self.from_choices.values()  # deleted or renamed
+        if lost:
+            self.send_from = None
+        self.from_box.config(values=list(self.from_choices))
+        self.from_box.set(next(text for text, name in self.from_choices.items() if name == self.send_from))
+        choices = [EVERYONE, *self.can_get_news()]
+        self.to_box.config(values=choices)
+        if lost or self.to_box.get() not in choices:  # never turn one person or account into everyone
+            self.to_box.set("")
+
+    def left_notes(self):
+        """{account in "Send from": how many emails it can still send}"""
+        left, notes = self.left_today(), {}
+        for text, name in self.from_choices.items():
+            if name:
+                count = 0 if name in self.limit_notes else left[name]
+                period = "this month" if self.accounts[name]["paid"] else "today"
+                notes[text] = "Monthly limit not set" if count is None else f"{count:,} left {period}"
+        return notes
+
+    def pick_send_from(self, _event=None):
+        self.send_from = self.from_choices[self.from_box.get()]
+        self.show_send_from()
+
+    def can_get_news(self):
+        """The subscribed people of the account chosen in "Send from"."""
+        return [e for e, p in self.people.items() if p["subscribed"] and self.send_from in (None, p["account"])]
+
     def send(self):
-        account = self.active_account()
         subject = self.subject.get().strip()
         body = self.body.get("1.0", "end").strip()
-        if not account:
-            return messagebox.showerror("Send news", NO_ACCOUNT)
         chosen = self.to_box.get()
         if not chosen:
             return messagebox.showerror("Send news", "Choose who gets this news in the \"Send to\" box.")
         if not subject or not body:
             return messagebox.showerror("Send news", "Write a subject and a message.")
-        problem = sender.why_not_usable(account)
-        if problem:
-            self.refresh_accounts()
-            return messagebox.showerror("Send news", problem)
         try:
             already = db.who_got(db.make_news_id(subject, body))
-            api_key = unprotect(account["encrypted_key"])
-        except (OSError, ValueError, sqlite3.Error) as error:
+        except sqlite3.Error as error:
             return messagebox.showerror("Send news", str(error))
-
-        subscribed = {e: p["name"] for e, p in self.people.items()
-                      if p["subscribed"] and chosen in (EVERYONE, e)}
-        recipients = {e: n for e, n in subscribed.items() if e not in already}
-        jobs = [{"email": e, "name": n, "subject": subject, "body": body}
-                for e, n in recipients.items()]
+        subscribed = [e for e in self.can_get_news() if chosen in (EVERYONE, e)]
+        recipients = [e for e in subscribed if e not in already]
         if not recipients:
             return messagebox.showinfo(
-                "Send news", "Nobody to send to. Everyone subscribed already got this news, or nobody is subscribed yet."
+                "Send news", "Nobody to send to. Everyone subscribed here already got this news, or nobody is subscribed yet."
                 if chosen == EVERYONE else f"{chosen} already got this news.")
-        if len(recipients) > sender.MAX_RECIPIENTS:
-            return messagebox.showerror("Send news", f"This would go to {len(recipients)} people. "
-                                        f"The limit is {sender.MAX_RECIPIENTS}.")
-        left = self.left_today(account)
-        if left is not None and len(recipients) > left:
-            return messagebox.showerror("Send news", f"This would send {len(recipients)} emails, but "
-                                        f"\"{account['name']}\" can send only {left} more today.")
+        # Everyone gets it from their own account. If that one can't send, no other account does it instead.
+        self.check_limit()
+        left = self.left_today()
+        groups, lines, problems = [], [], []
+        names = sorted({self.people[e]["account"] for e in recipients})
+        most = max(2, 10 // len(names))  # with many accounts, fewer people of each fit in the popup
+        for name in names:
+            emails = [e for e in recipients if self.people[e]["account"] == name]
+            problem = self.why_not(name) or self.limit_notes.get(name)
+            if not problem and left[name] is not None and len(emails) > left[name]:
+                problem = f"This would send {len(emails)} emails, but it can send only {left[name]} more today."
+            if not problem:
+                try:
+                    api_key = unprotect(self.accounts[name]["encrypted_key"])
+                except (OSError, ValueError) as error:
+                    problem = str(error)
+            if problem:
+                problems.append(f"{name or 'No account'}: {problem}\n" + short_list(emails, most))
+                continue
+            groups.append((self.accounts[name], api_key, [
+                {"email": e, "name": self.people[e]["name"], "subject": subject, "body": body} for e in emails]))
+            lines.append(f"From {name} ({self.accounts[name]['from_email']}) to {len(emails)}:\n" + short_list(emails, most))
+        if not groups:
+            return messagebox.showerror("Send news", short_list(problems, 6))
+        lines = [short_list(lines, 6)]
+        if problems:
+            lines.append("WILL NOT GET IT:\n" + short_list(problems, 4))
         if not messagebox.askyesno(
             "Send this news now?",
-            f"From: {account['from_email']}\nSubject: {subject}\n"
-            f"Skipped (already got it): {len(subscribed) - len(recipients)}\n\n"
-            f"To ({len(recipients)}):\n" + short_list(recipients), default="no",
+            f"Subject: {subject}\nSkipped (already got it): {len(subscribed) - len(recipients)}\n\n"
+            + "\n\n".join(lines), default="no",
         ):
             return
-        self.start_sending(account, api_key, jobs)
-
-    def start_sending(self, account, api_key, jobs):
-        self.show(f"Sending to {len(jobs)}...")
-        self.run_in_background(self.work, account, api_key, jobs)
+        self.show(f"Sending to {sum(len(jobs) for _, _, jobs in groups)}...")
+        self.run_in_background(self.work, groups)
 
     def run_in_background(self, work, *data):
         self.busy = True
         self.send_button.config(state="disabled")
         threading.Thread(target=work, args=data).start()
 
-    def work(self, account, api_key, jobs):
+    def work(self, groups):
+        """groups is [(account, API key, jobs)]. A problem with one account doesn't stop the others."""
         count = 0
         try:
-            count = sender.deliver(account, api_key, jobs, self.messages.put)
+            for account, api_key, jobs in groups:
+                count += sender.deliver(account, api_key, jobs, lambda text, name=account["name"]: self.report(name, text))
         finally:
-            self.messages.put(f"Finished: {count} of {len(jobs)} accepted.")
+            self.messages.put(f"Finished: {count} of {sum(len(jobs) for _, _, jobs in groups)} accepted.")
             self.messages.put(None)
 
-    def daily_work(self, account, api_key, jobs):
-        problem = "An unexpected error happened."
+    def daily_work(self, groups):
         try:
-            problem = sender.deliver_daily(account, api_key, jobs, self.report_daily, lambda: self.bot_on)
+            for account, api_key, jobs in groups:
+                problem = "An unexpected error happened."
+                try:
+                    problem = sender.deliver_daily(account, api_key, jobs, self.report_daily, lambda: self.bot_on)
+                finally:
+                    if problem:
+                        self.messages.put(("stop", account["name"], problem))
         finally:
-            if problem:
-                self.messages.put(("stop", problem))
             self.messages.put(None)
+
+    def report(self, name, text):
+        self.messages.put(text)
+        if sender.is_limit(text):  # pauses the account
+            self.messages.put(("stop", name, text))
 
     def report_daily(self, text):
         self.messages.put(("daily", f"{datetime.now():%Y-%m-%d %H:%M}  {text}"))
@@ -511,16 +525,17 @@ class App(tk.Tk):
             if message is None:
                 self.busy = False
                 self.send_button.config(state="normal")
+                self.check_limit()
                 self.refresh_analyze()
             elif isinstance(message, str):
                 self.show(message)
             elif message[0] == "daily":
                 self.show(message[1])
-            elif sender.is_limit(message[1]) and self.active_account():
-                self.refused[self.active_account()["name"]] = datetime.now() + timedelta(hours=1)
+            elif sender.is_limit(message[2]):
+                self.refused[message[1]] = datetime.now() + timedelta(hours=1)
                 self.check_limit()
             else:
-                self.stop_daily(message[1])
+                self.stop_account(message[1], message[2])
         self.after(100, self.read_messages)
 
     def show(self, text):
@@ -640,34 +655,43 @@ class App(tk.Tk):
 
     def build_people(self, frame):
         frame.columnconfigure(0, weight=1)
-        frame.rowconfigure(0, weight=1)
-        columns = [("email", "Email", 200, True), ("name", "Name", 80, True), ("template", "Template", 100, True),
-                   ("country", "Country", 190, True), ("times", "Every day at", 120, True),
-                   ("end_date", "End date", 90, False), ("subscribed", "Subscribed", 80, False)]
+        frame.rowconfigure(1, weight=1)
+        row = ttk.Frame(frame)
+        row.grid(row=0, column=0, sticky="ew", pady=(0, 8))
+        row.columnconfigure(1, weight=1)
+        ttk.Label(row, text="Show recipients of").grid(row=0, column=0, padx=(0, 8))
+        self.group = None  # the account whose people are shown: None is everyone, "" is people without one
+        self.group_box = FilterBox(row)
+        self.group_box.grid(row=0, column=1, sticky="ew")
+        self.group_box.bind("<<ComboboxSelected>>", self.pick_group)
+        columns = [("email", "Email", 200, True), ("name", "Name", 65, True), ("account", "Account", 85, True),
+                   ("template", "Template", 85, True), ("country", "Country", 165, True),
+                   ("times", "Every day at", 105, True), ("end_date", "End date", 82, False), ("subscribed", "Subscribed", 80, False)]
         # A click on a row edits only that person; the checkboxes choose several
         cells = {column[0]: lambda email: self.people_list.show_ticks({email}) for column in columns}
         cells["subscribed"] = self.switch_person
         self.people_list = TickList(frame, columns, cells, on_tick=self.open_people)
-        self.people_list.grid(row=0, column=0, sticky="nsew")
+        self.people_list.grid(row=1, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(frame, command=self.people_list.yview)
-        scroll.grid(row=0, column=1, sticky="ns")
+        scroll.grid(row=1, column=1, sticky="ns")
         self.people_list.config(yscrollcommand=scroll.set)
 
         self.person_box = box = ttk.LabelFrame(frame, padding=8)
-        box.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        box.grid(row=2, column=0, sticky="ew", pady=(8, 0))
         self.person_form, self.person_errors = {}, {}
         fields = [("email", "Email"), ("name", "Name (optional)"),
+                  ("account", "SendGrid account of their company (full ones are hidden)"),
                   ("template", "Message template"), ("country", "Country (time zone)"),
-                  ("times", "Send every day at (choose, or type like 09:00, 13:30)"),
+                  ("times", "Send every day at (choose, or type like 08:30)"),
                   ("end_date", "End date, the last day (choose, or type like 2026-12-31)")]
         for i, (field, title) in enumerate(fields):
             row, column = i // 2 * 3, i % 2
             box.columnconfigure(column, weight=1, uniform="person")
             ttk.Label(box, text=title).grid(row=row, column=column, sticky="w")
-            if field in ("template", "country"):
+            if field in ("account", "template", "country"):
                 entry = FilterBox(box)
             elif field == "times":
-                entry = TimesBox(box, allow_default=True)
+                entry = time_box(box, [daily.DEFAULT, *daily.CLOCKS])
             elif field == "end_date":
                 entry = FilterBox(box, list(daily.END_DATES), typed_date, "Nothing found. You can type a full date, like 2026-12-31")
                 entry.bind("<<ComboboxSelected>>", self.pick_end_date)
@@ -680,10 +704,29 @@ class App(tk.Tk):
             self.person_errors[field].grid(row=row + 2, column=column, sticky="w")
         self.person_form["country"].config(values=[daily.DEFAULT, *zones.COUNTRIES])
         buttons = ttk.Frame(box)
-        buttons.grid(row=9, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        buttons.grid(row=12, column=0, columnspan=2, sticky="w", pady=(4, 0))
         for title, command in (("Save", self.save_person), ("New person", self.clear_person),
                                ("Unsubscribe ticked", self.unsubscribe), ("Delete ticked", self.delete_people)):
             ttk.Button(buttons, text=title, command=command).pack(side="left", padx=(0, 8))
+
+    def show_groups(self):
+        """List the accounts with their numbers, and keep the chosen one."""
+        self.groups = {f"All accounts ({len(self.people)})": None}
+        for name in self.accounts:
+            off = "" if self.state(name) == "on" else f", {self.state(name)}"
+            self.groups[f"{name} ({self.count_people(name)} of {sender.PEOPLE_PER_ACCOUNT}{off})"] = name
+        if self.count_people(""):
+            self.groups[f"No account ({self.count_people('')})"] = ""
+        if self.group not in self.groups.values():
+            self.group = None
+        self.group_box.config(values=list(self.groups))
+        self.group_box.set(next(text for text, name in self.groups.items() if name == self.group))
+
+    def pick_group(self, _event=None):
+        self.group = self.groups[self.group_box.get()]
+        self.clear_person()  # nobody who is hidden stays ticked
+        self.show_people()
+        self.people_list.yview_moveto(0)
 
     def pick_end_date(self, _event=None):
         """Turn a choice like "A week" into its date."""
@@ -698,22 +741,43 @@ class App(tk.Tk):
         return daily.with_defaults(person, self.defaults or {"times": "", "country": zones.DEFAULT})
 
     def count_active(self):
-        return sum(daily.is_active(self.full(p)) for p in self.people.values())
+        return sum(daily.is_active(self.full(p)) and not self.why_not(p["account"]) for p in self.people.values())
 
     def refresh_people(self):
         self.daily_paused = False
         self.show_bot()
         self.people = db.get_people()
+        self.stopped = {}
+        self.show_people()
+        self.show_send_from()
+        self.show_bot()
+
+    def show_people(self):
+        """Fill the list with the chosen group, ordered by account."""
+        self.show_groups()
         rows = {}
-        for email, p in self.people.items():
+        for email, p in sorted(self.people.items(), key=lambda item: item[1]["account"].casefold()):
+            if self.group not in (None, p["account"]):
+                continue
+            state = self.state(p["account"]) if p["account"] in self.accounts else "on"
             tag = "expired" if daily.has_ended(self.full(p)) else "" if p["subscribed"] else "off"
-            rows[email] = ((email, p["name"], p["template"] or daily.DEFAULT, p["country"] or daily.DEFAULT,
+            rows[email] = ((email, p["name"], (p["account"] or "-") + ("" if state == "on" else f" ({state})"),
+                            p["template"] or daily.DEFAULT, p["country"] or daily.DEFAULT,
                             p["times"] or daily.DEFAULT, p["end_date"] or "Never", ON if p["subscribed"] else OFF), tag)
         self.people_list.fill(rows)
-        choices = [EVERYONE, *(email for email, p in self.people.items() if p["subscribed"])]
-        self.to_box.config(values=choices)
-        if self.to_box.get() not in choices:  # never turn one person into everyone
-            self.to_box.set("")
+
+    def is_full(self, name):
+        """True if this account already has its 100 recipients."""
+        return self.count_people(name) >= sender.PEOPLE_PER_ACCOUNT
+
+    def count_people(self, name):
+        return sum(p["account"] == name for p in self.people.values())
+
+    def account_choices(self, people):
+        """The accounts that can be chosen: not full or expired, and the ones these people already have."""
+        own = {p["account"] for p in people}
+        return [name for name, account in self.accounts.items()
+                if name in own or not (self.is_full(name) or sender.is_expired(account))]
 
     def change_people(self, change, *data):
         """Save a change to recipients, then show it."""
@@ -743,7 +807,11 @@ class App(tk.Tk):
         else:
             self.person_box.config(text=f"Edit {len(people)} people (boxes you leave empty stay as they are)")
         # What the form shows when nothing was chosen for a person
-        shown = {"template": daily.DEFAULT, "country": daily.DEFAULT, "times": daily.DEFAULT, "end_date": daily.NO_END}
+        choices = self.account_choices(people)
+        self.person_form["account"].config(values=choices)
+        only = self.group if self.group in choices else choices[0] if len(choices) == 1 else ""
+        shown = {"account": "" if people else only, "template": daily.DEFAULT, "country": daily.DEFAULT,
+                 "times": daily.DEFAULT, "end_date": daily.NO_END}
         for field, box in self.person_form.items():
             values = {person[field] or shown.get(field, "") for person in people} or {shown.get(field, "")}
             value = values.pop() if len(values) == 1 else ""
@@ -773,6 +841,9 @@ class App(tk.Tk):
                 errors["email"] = "This email is already in the list. Click it there to edit it."
         # Empty stays as it is for several people; for one person it means the default
         kept = [field for field, value in typed.items() if many and not value]
+        if not many and not typed["account"]:
+            errors["account"] = "Choose an account." if self.account_choices([]) else (
+                "Add a SendGrid account first. Every account is full, expired or missing.")
         for field in ("template", "country"):
             if typed[field] == daily.DEFAULT:
                 typed[field] = ""
@@ -790,9 +861,22 @@ class App(tk.Tk):
             people[email] = person
             if "end_date" not in errors and person["end_date"] != old.get("end_date", "") and daily.has_ended(self.full(person)):
                 errors["end_date"] = "This date has already passed."
+        name = typed["account"]
+        moved = [email for email in people if self.people.get(email, {}).get("account", "") != name] if name else []
+        if moved:
+            room = sender.PEOPLE_PER_ACCOUNT - self.count_people(name)
+            if len(moved) > room:
+                errors["account"] = f"This account has room for {max(0, room)} more ({sender.PEOPLE_PER_ACCOUNT} is the most)."
         for field, label in self.person_errors.items():
             label.config(text=errors.get(field, ""))
         if errors:
+            return
+        company = self.accounts[name]["company_name"] if name else ""
+        others = [email for email in moved if email and self.people[email]["account"] in self.accounts
+                  and self.accounts[self.people[email]["account"]]["company_name"].strip().lower() != company.strip().lower()]
+        if others and not messagebox.askyesno(
+                "Recipients", f"These people will get their messages from another company, \"{company}\":\n\n"
+                + "\n".join(others) + "\n\nDid they sign up for news from that company?", default="no"):
             return
         if not self.change_people(db.save_people, people):
             return
@@ -802,12 +886,12 @@ class App(tk.Tk):
                  f"{person['email']} was {'updated' if ticked else 'added'} successfully."]
         if not many:
             full = self.full(person)
-            lines.append(f"\"{full['template']}\" every day at {full['times']}\n{full['country']}\n"
+            lines.append(f"From \"{full['account']}\"\n\"{full['template']}\" every day at {full['times']}\n{full['country']}\n"
                          + (f"until {full['end_date']}" if full["end_date"] else "with no end date"))
         if any(not p.get("subscribed", True) for p in people.values()):
             lines.append("People whose switch is off get nothing until you turn it on.")
         if any(daily.is_active(self.full({"subscribed": True, **p})) for p in people.values()):
-            problem = self.daily_problem()
+            problem = self.daily_problem() or ("" if many else self.why_not(person["account"]))
             lines.append(f"Daily messages can't be sent yet: {problem}" if problem else
                          "Daily messages are sent automatically while this app is open.")
         messagebox.showinfo("Recipients", "\n\n".join(lines))
@@ -842,19 +926,42 @@ class App(tk.Tk):
 
     # ----- Daily sending -----
 
+    def why_not(self, name):
+        """The reason nothing can be sent from this account, or ''. Its daily limit is not checked here."""
+        if name not in self.accounts:
+            return "Choose a SendGrid account for these people on the Recipients page."
+        return sender.why_not_usable(self.accounts[name])
+
+    def blocked(self):
+        """{account name: reason} for accounts whose people don't get their daily messages now."""
+        used = {p["account"] for p in self.people.values() if daily.is_active(self.full(p))}
+        found = {name: self.stopped.get(name) or self.why_not(name) or self.limit_notes.get(name) for name in sorted(used)}
+        return {name: reason for name, reason in found.items() if reason}
+
     def show_bot(self):
         running = self.bot_on and not self.daily_paused
-        waiting = running and self.limit_note
-        self.start_button.config(state="disabled" if running else "normal")
+        blocked = self.blocked() if running else {}
+        used = {p["account"] for p in self.people.values() if daily.is_active(self.full(p))}
+        broken = [name for name in blocked if name in self.stopped]
+        names = ", ".join(name or "no account" for name in blocked)
+        green, orange, red = "#2e7d32", "#b26a00", "#c62828"
+        if not self.bot_on:
+            text, color = "Stopped: no daily messages are sent.", red
+        elif self.daily_paused or (broken and len(broken) == len(used)):
+            text, color = "Stopped after a problem. See the results below.", red
+        elif blocked and len(blocked) == len(used):
+            text, color = "Waiting: " + (blocked.popitem()[1] if len(blocked) == 1 else
+                                         "these accounts can't send now: " + names), orange
+        elif blocked:
+            text, color = f"Running, but not for: {names}. See Analyze.", orange
+        else:
+            text, color = "Running: daily messages are sent at their times while this app is open.", green
+        self.start_button.config(state="disabled" if running and not self.stopped else "normal")
         self.stop_button.config(state="normal" if self.bot_on else "disabled")
-        self.bot_label.config(
-            text=f"Waiting: {self.limit_note}" if waiting else
-                 "Running: daily messages are sent at their times while this app is open." if running else
-                 "Stopped after a problem. See the results below." if self.bot_on else
-                 "Stopped: no daily messages are sent.", foreground="#b26a00" if waiting else "#2e7d32" if running else "#c62828")
+        self.bot_label.config(text=text, foreground=color)
 
     def start_bot(self):
-        problem = self.account_problem()
+        problem = self.sending_problem()
         if problem:
             return messagebox.showerror("Start bot", problem)
         try:
@@ -863,14 +970,14 @@ class App(tk.Tk):
             self.bot_on, self.bot_started = db.get_bot()
         except sqlite3.Error as error:
             return messagebox.showerror("Start bot", f"Could not save: {error}")
-        self.daily_paused = False
+        self.daily_paused, self.stopped = False, {}
         self.show_bot()
         count = self.count_active()
         self.show(f"{datetime.now():%Y-%m-%d %H:%M}  Bot started. People who get daily messages: {count}")
 
     def stop_bot(self):
         self.bot_on = False  # first, so a list that is being sent stops too
-        self.daily_paused = False
+        self.daily_paused, self.stopped = False, {}
         self.show_bot()
         self.show(f"{datetime.now():%Y-%m-%d %H:%M}  Bot stopped.")
         try:
@@ -879,40 +986,52 @@ class App(tk.Tk):
             messagebox.showerror("Stop bot", "The bot is stopped, but that could not be saved. "
                                  f"It will run again when you reopen the app.\n{error}")
 
-    def left_today(self, account):
-        """Emails this account can still send today, or None if its limit is unknown."""
+    def left_today(self):
+        """{account name: emails it can still send today, or None if its limit is unknown}"""
         days = stats.per_day((name, moment) for name, _, moment in db.sent_rows())
-        return stats.left(account, days.get(account["name"], {}), date.today())["day"]
+        return {name: stats.left(account, days.get(name, {}), date.today())["day"]
+                for name, account in self.accounts.items()}
 
     def check_limit(self):
-        """Wait while the account in use has no emails left, and go on by itself when it has."""
-        account, note = self.active_account(), ""
-        if account and not sender.why_not_usable(account):
-            retry = self.refused.get(account["name"])
-            if self.left_today(account) == 0:
-                note = (f"\"{account['name']}\" used all its emails for "
-                        f"{'this month' if account['paid'] else 'today'}. The bot starts again by itself.")
+        """Pause each account that has no emails left, and turn it on again when it has some."""
+        left, notes = self.left_today(), {}
+        for name, account in self.accounts.items():
+            retry = self.refused.get(name)
+            if self.why_not(name):
+                continue
+            if left[name] == 0:
+                notes[name] = (f"\"{name}\" used all its emails for {'this month' if account['paid'] else 'today'}. "
+                               "It turns on again by itself.")
             elif retry and datetime.now() < retry:
-                note = f"SendGrid says \"{account['name']}\" used all its emails. The bot tries again at {retry:%H:%M}."
-        if note != self.limit_note:
-            self.limit_note = note
-            if self.bot_on:
-                self.show(f"{datetime.now():%Y-%m-%d %H:%M}  "
-                          + (f"Bot is waiting. {note}" if note else "Bot started again. The account can send now."))
+                notes[name] = f"SendGrid says \"{name}\" used all its emails. It turns on again at {retry:%H:%M}."
+        old, self.limit_notes = self.limit_notes, notes
+        for name in sorted(old.keys() | notes.keys()):
+            if name in notes and notes[name] != old.get(name):
+                self.show(f"{datetime.now():%Y-%m-%d %H:%M}  Paused: {notes[name]}")
+            elif name not in notes and not self.why_not(name):  # not when the user switched it off
+                self.show(f"{datetime.now():%Y-%m-%d %H:%M}  On again: \"{name}\" can send now.")
+        if old.keys() != notes.keys():
+            self.show_accounts()
+            self.show_people()
+            self.show_send_from()
         self.show_bot()
 
     def daily_problem(self):
-        """The reason daily messages can't be sent, or ''."""
-        return self.account_problem() if self.bot_on else BOT_OFF
+        """The reason no daily messages can be sent at all, or ''."""
+        return self.sending_problem() if self.bot_on else BOT_OFF
 
-    def account_problem(self):
-        account = self.active_account()
-        if not account:
+    def sending_problem(self):
+        if not any(account["enabled"] for account in self.accounts.values()):
             return NO_ACCOUNT
-        count = self.count_active()
-        if count > sender.MAX_RECIPIENTS:
-            return f"{count} people have daily messages. The limit is {sender.MAX_RECIPIENTS}."
-        return sender.why_not_usable(account)
+        return ""
+
+    def stop_account(self, name, reason):
+        """Stop the daily messages of one account. The other accounts go on."""
+        self.stopped[name] = reason
+        self.show_bot()
+        self.show(f"Daily messages stopped for {name or 'people without an account'}. {reason}")
+        messagebox.showwarning("Daily messages stopped", f"{name or 'No account'}: {reason}\n\nTo start again, fix it and "
+                               "click \"Start bot\" on the Send news page.")
 
     def stop_daily(self, reason):
         self.daily_paused = True
@@ -935,7 +1054,7 @@ class App(tk.Tk):
         self.check_limit()
         now = datetime.now(timezone.utc)
         jobs, done = [], db.daily_done()
-        paused = self.daily_paused
+        paused, stopped = self.daily_paused, self.stopped
         for email, person in self.people.items() if self.bot_on and not paused else []:
             person = self.full(person)
             # Times from before the last change to this person, the defaults or the bot are never sent late
@@ -944,22 +1063,33 @@ class App(tk.Tk):
             template = self.templates.get(person["template"])
             for day, clock in daily.due(person, now, changed) if template else []:
                 if (email, day, clock) not in done:
-                    jobs.append({"email": email, "name": person["name"], "subject": template["subject"],
+                    jobs.append({"account": person["account"], "email": email, "name": person["name"],
+                                 "subject": template["subject"],
                                  "body": template["body"], "day": day, "time": clock})
         ended = [email for email, p in self.people.items() if p["subscribed"] and daily.has_ended(self.full(p))]
         if ended:
             db.set_subscribed(ended, False)
             self.refresh_people()
-            self.daily_paused = paused
+            self.daily_paused, self.stopped = paused, stopped
             self.show_bot()
             self.show(f"End date passed, unsubscribed: {', '.join(ended)}")
-        if jobs and not self.limit_note:
-            problem = self.daily_problem()
+        off = {name for name, account in self.accounts.items() if not account["enabled"]}  # the user's choice, no problem
+        left, groups, problems = self.left_today(), [], {}
+        for name in sorted({job["account"] for job in jobs} - off - set(self.stopped) - set(self.limit_notes)):
+            problem = self.why_not(name)
+            if not problem:
+                try:
+                    key = unprotect(self.accounts[name]["encrypted_key"])
+                    # Only what this account can still send. None keeps them all.
+                    groups.append((self.accounts[name], key, [j for j in jobs if j["account"] == name][:left[name]]))
+                except (OSError, ValueError) as error:
+                    problem = str(error)
             if problem:
-                return self.stop_daily(problem)
-            account = self.active_account()
-            jobs = jobs[:self.left_today(account)]  # None keeps them all
-            self.run_in_background(self.daily_work, account, unprotect(account["encrypted_key"]), jobs)
+                problems[name] = problem
+        if groups:
+            self.run_in_background(self.daily_work, groups)
+        for name, problem in problems.items():
+            self.stop_account(name, problem)
 
     # ----- Accounts tab -----
 
@@ -1006,22 +1136,32 @@ class App(tk.Tk):
         self.clear_account()
 
     def refresh_accounts(self):
-        self.daily_paused = False
-        self.show_bot()
+        self.daily_paused, self.stopped = False, {}
         self.accounts = db.get_accounts()
+        self.check_limit()
+        self.show_accounts()
+        self.show_send_from()
+        self.show_bot()
+
+    def state(self, name):
+        """expired, paused (its emails are used up, it turns on again by itself), on, or off (by the user)."""
+        account = self.accounts[name]
+        return ("expired" if sender.is_expired(account) else "off" if not account["enabled"] else
+                "paused" if name in self.limit_notes else "on")
+
+    def show_accounts(self):
         rows = {}
         for name, account in self.accounts.items():
-            expired = sender.is_expired(account)
-            use = "Expired" if expired else ON if account["enabled"] else OFF
+            state = self.state(name)
+            use = {"on": ON, "off": OFF}.get(state, state.capitalize())
             end = sender.trial_end(account) or ("Paid" if account["paid"] else "No date")
-            rows[name] = (name, use, end), "expired" if expired else "" if account["enabled"] else "off"
+            rows[name] = (name, use, end), state
         self.account_list.fill(rows)
-        account = self.active_account()
-        self.sender_label.config(text=f"{account['name']}  ({account['from_email']})" if account else NO_ACCOUNT)
 
-    def active_account(self):
-        """The one account that is switched on, or None."""
-        return next((account for account in self.accounts.values() if account["enabled"]), None)
+    def company_account(self, company, but):
+        """The other account that is on for this company, or None."""
+        return next((name for name, a in self.accounts.items() if a["enabled"] and name != but
+                     and a["company_name"].strip().lower() == company.strip().lower()), None)
 
     def check_expired(self):
         """Tell the user once about each expired account: at start, then every hour."""
@@ -1045,6 +1185,7 @@ class App(tk.Tk):
         except sqlite3.Error as error:
             return messagebox.showerror("Accounts", str(error))
         self.refresh_accounts()
+        self.refresh_people()
 
     def show_key(self, visible):
         self.key_visible = visible
@@ -1123,19 +1264,21 @@ class App(tk.Tk):
         values["paid"] = int(self.paid.get())
         values["monthly_limit"] = int(limit or 0)
         values["enabled"] = self.accounts[self.editing]["enabled"] if self.editing else 0
-        active = self.active_account()
-        use_it = not self.editing and (not active or sender.is_expired(active))
+        active = self.company_account(values["company_name"], self.editing)
+        use_it = values["enabled"] if self.editing else not active or sender.is_expired(self.accounts[active])
         try:
             values["encrypted_key"] = protect(values.pop("key"))
             db.save_account(self.editing, values)
-            if use_it:  # nothing else can send, so start with this one
+            self.refused.pop(values["name"], None)  # it may have a bigger plan now
+            if use_it:  # also turns off another account of the same company
                 db.set_enabled(values["name"], True)
         except (OSError, sqlite3.Error) as error:
             return messagebox.showerror("Accounts", f"Could not save: {error}")
         result = f"\"{values['name']}\" was {'updated' if self.editing else 'added'} successfully."
         if not self.editing and not use_it:
-            result += f"\nIt is off, because \"{active['name']}\" is in use. Click its switch to use it instead."
+            result += f"\nIt is off, because \"{active}\" is in use for the same company. Click its switch to use it instead."
         self.refresh_accounts()
+        self.refresh_people()  # they follow a new account name
         self.clear_account()
         expired = sender.is_expired(values)
         if expired:
@@ -1147,6 +1290,12 @@ class App(tk.Tk):
         names = sorted(self.account_list.ticked)
         if not names:
             return messagebox.showinfo("Accounts", "Tick the accounts you want to delete first.")
+        linked = [f"{name} (recipients: {self.count_people(name)})" for name in names if self.count_people(name)]
+        if linked:
+            return messagebox.showerror(
+                "Accounts", "Nothing was deleted, because these accounts still have recipients:\n\n" + short_list(linked)
+                + "\n\nOn the Recipients page, choose another account for these people or delete them first. "
+                "Unsubscribed people count too.")
         if not messagebox.askyesno("Accounts", "Delete these accounts from this app? This can't be undone.\n\n"
                                    + "\n".join(names), default="no"):
             return
@@ -1155,6 +1304,7 @@ class App(tk.Tk):
         except sqlite3.Error as error:
             return messagebox.showerror("Accounts", f"Could not delete: {error}")
         self.refresh_accounts()
+        self.refresh_people()
         self.clear_account()
         messagebox.showinfo("Accounts", f"Deleted: {len(names)}")
 
@@ -1213,7 +1363,8 @@ class App(tk.Tk):
             ("account", "Account", 110), ("status", "Status", 56),
             ("sent_day", "Sent today", 74), ("sent_week", "This week", 70), ("sent_month", "This month", 76),
             ("sent_all", "In total", 56),
-            ("left_day", "Left today", 74), ("left_week", "Left this week", 96), ("left_month", "Left this month", 104)])
+            ("left_day", "Left today", 74), ("left_week", "Left this week", 96), ("left_month", "Left this month", 104),
+            ("people", "Recipients", 80)])
         ttk.Label(frame, text=f"Free trial: {stats.TRIAL_PER_DAY} emails a day until it ends. Paid plan: the monthly number "
                   "on the SendGrid accounts page.\nWeeks run Monday to Sunday. "
                   "Only emails sent with this app are counted, by the date on this PC.").grid(
@@ -1228,6 +1379,7 @@ class App(tk.Tk):
             table.column(name, width=int(width * scale), anchor=anchor)
         table.tag_configure("off", foreground="#888888")
         table.tag_configure("expired", foreground="#c62828")
+        table.tag_configure("paused", foreground="#b26a00")
         table.grid(row=row, column=0, sticky="nsew")
         scroll = ttk.Scrollbar(frame, command=table.yview)
         scroll.grid(row=row, column=1, sticky="ns")
@@ -1249,23 +1401,25 @@ class App(tk.Tk):
             used = [stats.sent_between(days, *span) for span in stats.periods(today).values()]
             left = ["Set limit" if n is None else f"{n:,}"
                     for n in stats.left(account, with_waiting.get(name, {}), today).values()]
-            expired = sender.is_expired(account)
-            status = "Expired" if expired else "On" if account["enabled"] else "Off"
-            self.usage_list.insert("", "end", tags="expired" if expired else "" if account["enabled"] else "off",
-                                   values=(name, status, *used, sum(days.values()), *left))
+            state = self.state(name)
+            self.usage_list.insert("", "end", tags=state, values=(
+                                       name, state.capitalize(), *used, sum(days.values()), *left,
+                                           f"{self.count_people(name)} of {sender.PEOPLE_PER_ACCOUNT}"))
 
     def next_notices(self, waiting):
         """{email: moment of the next notice}, on this PC's clock."""
-        account, problem = self.active_account(), self.daily_problem()
+        problem = self.daily_problem()
         found = [(moment, email) for _, email, moment in waiting]
         for email, person in self.people.items() if self.defaults and not problem else []:
-            person = self.full(person)
+            person, name = self.full(person), person["account"]
+            if name in self.stopped or self.why_not(name):
+                continue
             # Two days always hold the next one, also when the clocks change
             for moment, _, _ in daily.upcoming(person, datetime.now(timezone.utc), 2):
                 pc = moment.astimezone().replace(tzinfo=None)
-                if self.limit_note and pc.date() == date.today():
+                if name in self.limit_notes and pc.date() == date.today():
                     continue  # the account has no emails left today
-                if not sender.why_not_usable(account, pc.date()):
+                if not sender.why_not_usable(self.accounts[name], pc.date()):
                     found.append((pc, email))
         coming = {}
         for moment, email in sorted(found):
@@ -1292,8 +1446,9 @@ class App(tk.Tk):
                 f"{last[email]:%Y-%m-%d %H:%M}" if email in last else "-",
                 f"{coming[email]:%Y-%m-%d %H:%M}" if email in coming else "-"))
         stopped = "Daily sending is paused after a problem. " if self.daily_paused else ""
+        notes = "\n".join(f"{name or 'No account'}: {reason}" for name, reason in self.blocked().items())
         self.recipient_note.config(text=f"{total} notices accepted by SendGrid in total. Times are on this PC's clock.\n"
-                                   + (f"{stopped}{self.daily_problem() or self.limit_note}".strip()
+                                   + (f"{stopped}{self.daily_problem() or notes}".strip()
                                       or "Daily notices are sent only while this app is open."))
 
 
