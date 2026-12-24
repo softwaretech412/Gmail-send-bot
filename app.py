@@ -243,13 +243,14 @@ class App(tk.Tk):
         self.title(APP_NAME)
         show_icon(self)
         scale = self.winfo_fpixels("1i") / 96  # match the Windows display scale
-        self.geometry(f"{int(1010 * scale)}x{int(720 * scale)}")
-        self.minsize(int(1010 * scale), int(680 * scale))
+        self.geometry(f"{int(1080 * scale)}x{int(720 * scale)}")
+        self.minsize(int(1080 * scale), int(680 * scale))
         ttk.Style(self).configure("Treeview", rowheight=int(22 * scale))
         db.setup()
         self.defaults = db.get_defaults()
         self.messages = queue.Queue()
         self.busy = False
+        self.checking_opens, self.open_problems = False, []
         self.bot_on, self.bot_started = db.get_bot()
         self.accounts, self.people = {}, {}
         self.limit_notes = {}  # {account name: why it waits}, when it used all its emails
@@ -442,12 +443,9 @@ class App(tk.Tk):
             already = db.who_got(db.make_news_id(subject, body))
         except sqlite3.Error as error:
             return messagebox.showerror("Send news", str(error))
-        subscribed = [e for e in self.can_get_news() if chosen in (EVERYONE, e)]
-        recipients = [e for e in subscribed if e not in already]
+        recipients = [e for e in self.can_get_news() if chosen in (EVERYONE, e)]
         if not recipients:
-            return messagebox.showinfo(
-                "Send news", "Nobody to send to. Everyone subscribed here already got this news, or nobody is subscribed yet."
-                if chosen == EVERYONE else f"{chosen} already got this news.")
+            return messagebox.showinfo("Send news", "Nobody to send to. Nobody is subscribed yet.")
         # Everyone gets it from their own account. If that one can't send, no other account does it instead.
         self.check_limit()
         left = self.left_today()
@@ -475,9 +473,10 @@ class App(tk.Tk):
         lines = [short_list(lines, 6)]
         if problems:
             lines.append("WILL NOT GET IT:\n" + short_list(problems, 4))
+        again = sum(job["email"] in already for _, _, jobs in groups for job in jobs)
         if not messagebox.askyesno(
             "Send this news now?",
-            f"Subject: {subject}\nSkipped (already got it): {len(subscribed) - len(recipients)}\n\n"
+            f"Subject: {subject}\n" + (f"Got this news before, and get it again: {again}\n" if again else "") + "\n"
             + "\n\n".join(lines), default="no",
         ):
             return
@@ -529,6 +528,10 @@ class App(tk.Tk):
                 self.refresh_analyze()
             elif isinstance(message, str):
                 self.show(message)
+            elif message[0] == "opens":
+                self.checking_opens, self.open_problems = False, message[1]
+                self.opens_button.config(state="normal", text="Check opens now")
+                self.refresh_analyze()
             elif message[0] == "daily":
                 self.show(message[1])
             elif sender.is_limit(message[2]):
@@ -1346,12 +1349,40 @@ class App(tk.Tk):
     def reset_analyze(self):
         self.open_section(0)
         self.refresh_analyze()
+        self.check_opens()
+
+    def check_opens(self):
+        """Ask SendGrid in the background who opened their messages."""
+        if self.checking_opens:
+            return
+        since = (date.today() - timedelta(days=sender.OPEN_DAYS)).isoformat()
+        accounts, problems = [], []
+        for name, people in db.tracked_since(since).items():
+            if name in self.accounts:
+                try:
+                    accounts.append((name, unprotect(self.accounts[name]["encrypted_key"]), people))
+                except (OSError, ValueError) as error:
+                    problems.append(f"{name}: {error}")
+        self.checking_opens = True
+        self.opens_button.config(state="disabled", text="Checking...")
+        threading.Thread(target=self.opens_work, args=(accounts, problems), daemon=True).start()
+
+    def opens_work(self, accounts, problems):
+        try:
+            problems = problems + sender.check_opens(accounts)
+        except Exception as error:
+            problems = [*problems, f"The opens could not be saved. {error}"]
+        self.messages.put(("opens", problems))
 
     def build_recipient_numbers(self, frame):
-        ttk.Label(frame, text="Notices sent to each recipient").grid(row=0, column=0, sticky="w", pady=(0, 4))
+        row = ttk.Frame(frame)
+        row.grid(row=0, column=0, sticky="ew", pady=(0, 4))
+        ttk.Label(row, text="Notices sent to each recipient, and how many they opened").pack(side="left")
+        self.opens_button = ttk.Button(row, text="Check opens now", command=self.check_opens)
+        self.opens_button.pack(side="right")
         self.recipient_list = self.number_list(frame, 1, [
             ("account", "Recipient", 205), ("today", "Today", 45), ("week", "This week", 68),
-            ("month", "This month", 75), ("total", "In total", 54), ("problems", "Problems", 64),
+            ("month", "This month", 75), ("total", "In total", 54), ("opened", "Opened", 70), ("problems", "Problems", 64),
             ("last", "Last sent", 112), ("next", "Next notice", 112)])
         self.recipient_note = ttk.Label(frame)
         self.recipient_note.grid(row=2, column=0, sticky="w", pady=(4, 0))
@@ -1431,7 +1462,7 @@ class App(tk.Tk):
         last = {}
         for _, email, moment in sent:
             last[email] = max(moment, last.get(email, moment))
-        problems = db.problems_per_person()
+        problems, opened = db.problems_per_person(), db.opened_per_person()
         self.recipient_list.delete(*self.recipient_list.get_children())
         total = 0
         # People in the list first, then deleted people who still have a history
@@ -1442,14 +1473,18 @@ class App(tk.Tk):
             person = self.people.get(email)
             used = [stats.sent_between(days, *span) for span in stats.periods(today).values()]
             self.recipient_list.insert("", "end", tags="" if person and person["subscribed"] else "off", values=(
-                email if person else f"{email}  (deleted)", *used, count, problems.get(email, 0),
+                email if person else f"{email}  (deleted)", *used, count,
+                "{} of {}".format(*opened[email]) if email in opened else "-", problems.get(email, 0),
                 f"{last[email]:%Y-%m-%d %H:%M}" if email in last else "-",
                 f"{coming[email]:%Y-%m-%d %H:%M}" if email in coming else "-"))
         stopped = "Daily sending is paused after a problem. " if self.daily_paused else ""
         notes = "\n".join(f"{name or 'No account'}: {reason}" for name, reason in self.blocked().items())
         self.recipient_note.config(text=f"{total} notices accepted by SendGrid in total. Times are on this PC's clock.\n"
                                    + (f"{stopped}{self.daily_problem() or notes}".strip()
-                                      or "Daily notices are sent only while this app is open."))
+                                      or "Daily notices are sent only while this app is open.")
+                                   + "\nOpened: only for messages sent since this was added. It is not exact, because some email "
+                                   "apps hide opens and others open by themselves."
+                                   + "".join(f"\n{problem}" for problem in self.open_problems))
 
 
 # ---------- Only one copy at a time ----------

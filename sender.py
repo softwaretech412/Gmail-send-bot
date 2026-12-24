@@ -1,12 +1,16 @@
 """Builds the emails and hands them to SendGrid."""
+import html
 import json
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import date, timedelta
 
 import db
 
 API_URL = "https://api.sendgrid.com/v3/mail/send"
+STATS_URL = "https://api.sendgrid.com/v3/categories/stats"
+OPEN_DAYS = 60  # look for new opens of messages this many days old
 PEOPLE_PER_ACCOUNT = 100  # most recipients that can be linked to one account
 TRIAL_DAYS = 60  # length of SendGrid's free trial
 
@@ -43,7 +47,8 @@ def why_not_usable(account, day=None):
     return ""
 
 
-def build_email(account, email, name, subject, body):
+def build_email(account, email, name, subject, body, code):
+    """code stands for the person in SendGrid's open numbers. Opens can only be counted in the HTML part."""
     unsubscribe = account["unsubscribe_email"]
     text = (
         f"Hello {name or 'there'},\n\n{body}\n\n--\n"
@@ -55,7 +60,12 @@ def build_email(account, email, name, subject, body):
         "personalizations": [{"to": [{"email": email}]}],
         "from": {"email": account["from_email"], "name": account["company_name"]},
         "subject": subject,
-        "content": [{"type": "text/plain", "value": text}],
+        "content": [{"type": "text/plain", "value": text},
+                    {"type": "text/html", "value": '<div style="font-family: sans-serif">'
+                     + html.escape(text).replace("\n", "<br>\n") + "</div>"}],
+        "categories": [code],
+        "tracking_settings": {"open_tracking": {"enable": True},
+                              "click_tracking": {"enable": False, "enable_text": False}},
         "headers": {"List-Unsubscribe": f"<mailto:{unsubscribe}?subject=unsubscribe>"},
     }
 
@@ -68,6 +78,37 @@ def send_email(api_key, data):
     )
     with urllib.request.urlopen(request, timeout=30):
         pass  # any 2xx means SendGrid accepted it
+
+
+def read_stats(api_key, codes, first_day):
+    """SendGrid's numbers for each day and code. It allows 10 codes at a time."""
+    query = urllib.parse.urlencode([("start_date", first_day), ("aggregated_by", "day"),
+                                    *(("categories", code) for code in codes)])
+    request = urllib.request.Request(f"{STATS_URL}?{query}", headers={"Authorization": f"Bearer {api_key}"})
+    with urllib.request.urlopen(request, timeout=30) as answer:
+        return json.load(answer)
+
+
+def check_opens(accounts):
+    """Read and save the opens. accounts is [(name, API key, {code: email})]. Returns the problems, one text each."""
+    problems = []
+    first_day = (date.today() - timedelta(days=OPEN_DAYS)).isoformat()
+    for name, api_key, people in accounts:
+        codes, opens = list(people), {}
+        try:
+            for i in range(0, len(codes), 10):
+                for day in read_stats(api_key, codes[i:i + 10], first_day):
+                    for row in day["stats"]:
+                        if row["name"] in people and row["metrics"]["unique_opens"]:
+                            opens[people[row["name"]], day["date"]] = row["metrics"]["unique_opens"]
+        except urllib.error.HTTPError as error:
+            problems.append(f"{name}: " + (
+                "this API key can't read the opens. In SendGrid, open Settings > API Keys and give it read access to Stats."
+                if error.code in (401, 403) else f"SendGrid could not give the opens (error {error.code})."))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            problems.append(f"{name}: the opens could not be read. {error}")
+        db.save_opens(name, opens)
+    return problems
 
 
 def is_limit(problem):
@@ -94,11 +135,12 @@ def deliver(account, api_key, jobs, report):
         email = job["email"]
         try:
             news_id = db.save_news(job["subject"], job["body"])
+            code = db.open_code(email)
         except Exception as error:
             report(f"STOPPED at {email}: could not save to the database, so it was not sent. {error}")
             return count
         try:
-            send_email(api_key, build_email(account, email, job["name"], job["subject"], job["body"]))
+            send_email(api_key, build_email(account, email, job["name"], job["subject"], job["body"], code))
         except urllib.error.HTTPError as error:
             report(f"STOPPED at {email}: {explain(error.code, error.read().decode(errors='replace'))}")
             return count
@@ -128,11 +170,12 @@ def deliver_daily(account, api_key, jobs, report, keep_going):
         key = job["email"], job["day"], job["time"]
         label = f"{job['email']}, {job['time']}"
         try:
+            code = db.open_code(job["email"])
             db.claim_daily(*key, db.save_news(job["subject"], job["body"]), account)
         except Exception as error:
             return f"The database could not be written, so {label} was not sent. {error}"
         try:
-            send_email(api_key, build_email(account, job["email"], job["name"], job["subject"], job["body"]))
+            send_email(api_key, build_email(account, job["email"], job["name"], job["subject"], job["body"], code))
         except urllib.error.HTTPError as error:
             if error.code < 500:  # refused: the next ones would be refused too
                 db.release_daily(*key)

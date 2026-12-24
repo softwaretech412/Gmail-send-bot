@@ -1,5 +1,6 @@
 """All saved data lives in one SQLite file: news.db"""
 import hashlib
+import secrets
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -41,6 +42,17 @@ CREATE TABLE IF NOT EXISTS daily_sent (
     updated_at TEXT NOT NULL,
     PRIMARY KEY (email, day, time)
 );
+CREATE TABLE IF NOT EXISTS open_codes (
+    email TEXT PRIMARY KEY,
+    code TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS opens (
+    email TEXT NOT NULL,
+    account TEXT NOT NULL,
+    day TEXT NOT NULL,
+    opened INTEGER NOT NULL,
+    PRIMARY KEY (email, account, day)
+);
 CREATE TABLE IF NOT EXISTS settings (
     name TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -61,8 +73,7 @@ CREATE TABLE IF NOT EXISTS sent (
     email TEXT NOT NULL,
     from_email TEXT NOT NULL,
     accepted_at TEXT NOT NULL,
-    scheduled_for TEXT,
-    PRIMARY KEY (news_id, email)
+    scheduled_for TEXT
 );
 """
 
@@ -90,6 +101,8 @@ def setup():
                 ("accounts", "enabled", "INTEGER NOT NULL DEFAULT 1"),
                 ("accounts", "monthly_limit", "INTEGER NOT NULL DEFAULT 0"),
                 ("sent", "account", "TEXT NOT NULL DEFAULT ''"),
+                ("sent", "tracked", "INTEGER NOT NULL DEFAULT 0"),  # 1 if SendGrid can count its opens
+                ("daily_sent", "tracked", "INTEGER NOT NULL DEFAULT 0"),
                 ("daily_sent", "account", "TEXT NOT NULL DEFAULT ''"),
                 ("recipients", "template", "TEXT NOT NULL DEFAULT ''"),
                 ("recipients", "country", "TEXT NOT NULL DEFAULT ''"),
@@ -102,6 +115,17 @@ def setup():
             c.execute("ALTER TABLE recipients ADD COLUMN account TEXT NOT NULL DEFAULT ''")
             # Until now everyone got their messages from the one account that was on
             c.execute("UPDATE recipients SET account = COALESCE((SELECT name FROM accounts WHERE enabled = 1 LIMIT 1), '')")
+        # Earlier versions could save the same news only once for each person
+        columns = c.execute("PRAGMA table_info(sent)").fetchall()
+        if any(row["pk"] for row in columns):
+            names = ", ".join(row["name"] for row in columns)
+            c.execute("BEGIN")
+            c.execute("CREATE TABLE sent_new (news_id TEXT NOT NULL REFERENCES news(id), email TEXT NOT NULL, "
+                      "from_email TEXT NOT NULL, accepted_at TEXT NOT NULL, scheduled_for TEXT, "
+                      "account TEXT NOT NULL DEFAULT '', tracked INTEGER NOT NULL DEFAULT 0)")
+            c.execute(f"INSERT INTO sent_new ({names}) SELECT {names} FROM sent")
+            c.execute("DROP TABLE sent")
+            c.execute("ALTER TABLE sent_new RENAME TO sent")
         # Earlier versions allowed several times a day ("09:00, 18:00"). Now the first one counts
         c.execute("UPDATE recipients SET times = substr(times, 1, 5) WHERE length(times) > 5")
         c.execute("UPDATE settings SET value = substr(value, 1, 5) WHERE name = 'default_times' AND length(value) > 5")
@@ -127,7 +151,7 @@ def save_account(old_name, account):
     with connect() as c:
         if old_name:
             c.execute("DELETE FROM accounts WHERE name = ?", (old_name,))
-            for table in ("sent", "daily_sent", "recipients"):  # they follow a new name
+            for table in ("sent", "daily_sent", "opens", "recipients"):  # they follow a new name
                 c.execute(f"UPDATE {table} SET account = ? WHERE account = ?", (account["name"], old_name))
         c.execute(
             "INSERT INTO accounts (name, encrypted_key, from_email, company_name, company_address, "
@@ -267,7 +291,7 @@ def who_got(news_id):
 
 def record_sent(news_id, email, account):
     with connect() as c:
-        c.execute("INSERT INTO sent (news_id, email, from_email, accepted_at, account) VALUES (?, ?, ?, ?, ?)",
+        c.execute("INSERT INTO sent (news_id, email, from_email, accepted_at, account, tracked) VALUES (?, ?, ?, ?, ?, 1)",
                   (news_id, email, account["from_email"], now(), account["name"]))
 
 
@@ -281,8 +305,8 @@ def daily_done():
 def claim_daily(email, day, time, news_id, account):
     """Written before sending, so a crash can never send the same message twice."""
     with connect() as c:
-        c.execute("INSERT INTO daily_sent (email, day, time, news_id, from_email, result, updated_at, account) "
-                  "VALUES (?, ?, ?, ?, ?, 'sending', ?, ?)",
+        c.execute("INSERT INTO daily_sent (email, day, time, news_id, from_email, result, updated_at, account, tracked) "
+                  "VALUES (?, ?, ?, ?, ?, 'sending', ?, ?, 1)",
                   (email, day, time, news_id, account["from_email"], now(), account["name"]))
 
 
@@ -310,6 +334,42 @@ def sent_rows():
                 for r in c.execute(
                     "SELECT account, email, COALESCE(scheduled_for, accepted_at) AS moment FROM sent UNION ALL "
                     "SELECT account, email, updated_at FROM daily_sent WHERE result = 'accepted'")]
+
+
+def open_code(email):
+    """A random code that stands for this person at SendGrid, so their email isn't used as a label there."""
+    with connect() as c:
+        c.execute("INSERT OR IGNORE INTO open_codes VALUES (?, ?)", (email, "r-" + secrets.token_hex(6)))
+        return c.execute("SELECT code FROM open_codes WHERE email = ?", (email,)).fetchone()["code"]
+
+
+def tracked_since(day):
+    """{account name: {code: email}} for people who got a message with open counting on that day or later."""
+    found = {}
+    with connect() as c:
+        for r in c.execute(
+                "SELECT DISTINCT s.account, s.email, o.code FROM (SELECT account, email FROM sent WHERE tracked = 1 AND "
+                "accepted_at >= :day UNION SELECT account, email FROM daily_sent WHERE tracked = 1 AND "
+                "result = 'accepted' AND updated_at >= :day) s JOIN open_codes o ON o.email = s.email", {"day": day}):
+            found.setdefault(r["account"], {})[r["code"]] = r["email"]
+    return found
+
+
+def save_opens(account, opens):
+    """opens is {(email, day): number}. SendGrid deletes old numbers, so a saved one never gets smaller."""
+    with connect() as c:
+        c.executemany("INSERT INTO opens VALUES (?, ?, ?, ?) ON CONFLICT (email, account, day) "
+                      "DO UPDATE SET opened = max(opened, excluded.opened)",
+                      [(email, account, day, number) for (email, day), number in opens.items()])
+
+
+def opened_per_person():
+    """{email: (messages opened, messages whose opens can be counted)}"""
+    with connect() as c:
+        opened = {r["email"]: r["n"] for r in c.execute("SELECT email, SUM(opened) AS n FROM opens GROUP BY email")}
+        return {r["email"]: (min(opened.get(r["email"], 0), r["n"]), r["n"]) for r in c.execute(
+            "SELECT email, COUNT(*) AS n FROM (SELECT email FROM sent WHERE tracked = 1 UNION ALL "
+            "SELECT email FROM daily_sent WHERE tracked = 1 AND result = 'accepted') GROUP BY email")}
 
 
 def problems_per_person():
