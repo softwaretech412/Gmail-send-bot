@@ -230,6 +230,11 @@ def time_box(parent, choices):
     return FilterBox(parent, choices, typed_time, "Nothing found. You can type a full time, like 08:30")
 
 
+def fits(search, email, name):
+    """True if every word of the search is in the email or the name."""
+    return all(word in f"{email} {name}".casefold() for word in search.casefold().split())
+
+
 def short_list(emails, most=10):
     """The first few emails, so a popup always fits on the screen."""
     emails = list(emails)
@@ -243,8 +248,8 @@ class App(tk.Tk):
         self.title(APP_NAME)
         show_icon(self)
         scale = self.winfo_fpixels("1i") / 96  # match the Windows display scale
-        self.geometry(f"{int(1080 * scale)}x{int(720 * scale)}")
-        self.minsize(int(1080 * scale), int(680 * scale))
+        self.geometry(f"{int(1170 * scale)}x{int(720 * scale)}")
+        self.minsize(int(1170 * scale), int(680 * scale))
         ttk.Style(self).configure("Treeview", rowheight=int(22 * scale))
         db.setup()
         self.defaults = db.get_defaults()
@@ -304,6 +309,7 @@ class App(tk.Tk):
 
     def reset_people(self):
         self.group = None
+        self.person_search.delete(0, "end")
         self.show_people()
         self.people_list.yview_moveto(0)
         self.clear_person()
@@ -661,12 +667,17 @@ class App(tk.Tk):
         frame.rowconfigure(1, weight=1)
         row = ttk.Frame(frame)
         row.grid(row=0, column=0, sticky="ew", pady=(0, 8))
-        row.columnconfigure(1, weight=1)
+        row.columnconfigure(1, weight=1, uniform="recipients")
+        row.columnconfigure(3, weight=1, uniform="recipients")
         ttk.Label(row, text="Show recipients of").grid(row=0, column=0, padx=(0, 8))
         self.group = None  # the account whose people are shown: None is everyone, "" is people without one
         self.group_box = FilterBox(row)
         self.group_box.grid(row=0, column=1, sticky="ew")
         self.group_box.bind("<<ComboboxSelected>>", self.pick_group)
+        ttk.Label(row, text="Search email or name").grid(row=0, column=2, padx=(16, 8))
+        self.person_search = ttk.Entry(row)
+        self.person_search.grid(row=0, column=3, sticky="ew")
+        self.person_search.bind("<KeyRelease>", lambda _event: self.show_people())
         columns = [("email", "Email", 200, True), ("name", "Name", 65, True), ("account", "Account", 85, True),
                    ("template", "Template", 85, True), ("country", "Country", 165, True),
                    ("times", "Every day at", 105, True), ("end_date", "End date", 82, False), ("subscribed", "Subscribed", 80, False)]
@@ -756,11 +767,13 @@ class App(tk.Tk):
         self.show_bot()
 
     def show_people(self):
-        """Fill the list with the chosen group, ordered by account."""
+        """Fill the list with the people who fit the group and the search, ordered by account.
+
+        Hidden people are unticked, so nobody you can't see is changed or deleted."""
         self.show_groups()
         rows = {}
         for email, p in sorted(self.people.items(), key=lambda item: item[1]["account"].casefold()):
-            if self.group not in (None, p["account"]):
+            if self.group not in (None, p["account"]) or not fits(self.person_search.get(), email, p["name"]):
                 continue
             state = self.state(p["account"]) if p["account"] in self.accounts else "on"
             tag = "expired" if daily.has_ended(self.full(p)) else "" if p["subscribed"] else "off"
@@ -1326,7 +1339,6 @@ class App(tk.Tk):
                              ("SendGrid accounts", self.build_account_numbers)):
             section = ttk.Frame(frame)
             section.columnconfigure(0, weight=1)
-            section.rowconfigure(1, weight=1)
             section.grid(row=0, column=1, sticky="nsew")
             build(section)
             self.sidebar.insert("end", f"  {title}")
@@ -1348,6 +1360,8 @@ class App(tk.Tk):
 
     def reset_analyze(self):
         self.open_section(0)
+        self.analyze_group, self.recipient_sort = None, ("", False)
+        self.search.delete(0, "end")
         self.refresh_analyze()
         self.check_opens()
 
@@ -1380,12 +1394,30 @@ class App(tk.Tk):
         ttk.Label(row, text="Notices sent to each recipient, and how many they opened").pack(side="left")
         self.opens_button = ttk.Button(row, text="Check opens now", command=self.check_opens)
         self.opens_button.pack(side="right")
-        self.recipient_list = self.number_list(frame, 1, [
-            ("account", "Recipient", 205), ("today", "Today", 45), ("week", "This week", 68),
+        row = ttk.Frame(frame)
+        row.grid(row=1, column=0, sticky="ew", pady=(0, 8))
+        row.columnconfigure(1, weight=1, uniform="analyze")
+        row.columnconfigure(3, weight=1, uniform="analyze")
+        ttk.Label(row, text="Show recipients of").grid(row=0, column=0, padx=(0, 8))
+        self.recipient_rows, self.analyze_group = [], None  # None is every account, "" is people without one
+        self.analyze_box = FilterBox(row)
+        self.analyze_box.grid(row=0, column=1, sticky="ew")
+        self.analyze_box.bind("<<ComboboxSelected>>", self.pick_analyze_group)
+        ttk.Label(row, text="Search email or name").grid(row=0, column=2, padx=(16, 8))
+        self.search = ttk.Entry(row)
+        self.search.grid(row=0, column=3, sticky="ew")
+        self.search.bind("<KeyRelease>", lambda _event: self.show_recipient_rows())
+        self.recipient_sort = "", False  # the column, and True for the highest first
+        columns = [
+            ("account", "Recipient", 205), ("linked", "Account", 90), ("today", "Today", 45), ("week", "This week", 68),
             ("month", "This month", 75), ("total", "In total", 54), ("opened", "Opened", 70), ("problems", "Problems", 64),
-            ("last", "Last sent", 112), ("next", "Next notice", 112)])
+            ("last", "Last sent", 112), ("next", "Next notice", 112)]
+        self.recipient_list = self.number_list(frame, 2, columns)
+        self.recipient_titles = {name: title for name, title, _ in columns}
+        for name in self.recipient_titles:
+            self.recipient_list.heading(name, command=lambda name=name: self.sort_recipients(name))
         self.recipient_note = ttk.Label(frame)
-        self.recipient_note.grid(row=2, column=0, sticky="w", pady=(4, 0))
+        self.recipient_note.grid(row=3, column=0, sticky="w", pady=(4, 0))
 
     def build_account_numbers(self, frame):
         ttk.Label(frame, text="Emails sent, and how many each account can still send").grid(
@@ -1405,13 +1437,14 @@ class App(tk.Tk):
         scale = self.winfo_fpixels("1i") / 96
         table = ttk.Treeview(frame, columns=[c[0] for c in columns], show="headings", height=5, selectmode="none")
         for name, title, width in columns:
-            anchor = "w" if name in ("account", "period") else "center"
+            anchor = "w" if name in ("account", "linked") else "center"
             table.heading(name, text=title, anchor=anchor)
             table.column(name, width=int(width * scale), anchor=anchor)
         table.tag_configure("off", foreground="#888888")
         table.tag_configure("expired", foreground="#c62828")
         table.tag_configure("paused", foreground="#b26a00")
         table.grid(row=row, column=0, sticky="nsew")
+        frame.rowconfigure(row, weight=1)
         scroll = ttk.Scrollbar(frame, command=table.yview)
         scroll.grid(row=row, column=1, sticky="ns")
         table.config(yscrollcommand=scroll.set)
@@ -1458,28 +1491,83 @@ class App(tk.Tk):
         return coming
 
     def show_recipient_numbers(self, sent, today, coming):
+        """Work out one row for each recipient. show_recipient_rows puts the chosen ones on the page."""
         by_person = stats.per_day((email, moment) for _, email, moment in sent)
-        last = {}
-        for _, email, moment in sent:
-            last[email] = max(moment, last.get(email, moment))
+        last, last_account = {}, {}
+        for account, email, moment in sent:
+            if email not in last or moment >= last[email]:
+                last[email], last_account[email] = moment, account
         problems, opened = db.problems_per_person(), db.opened_per_person()
-        self.recipient_list.delete(*self.recipient_list.get_children())
-        total = 0
+        self.recipient_rows = []
         # People in the list first, then deleted people who still have a history
         for email in [*self.people, *sorted((set(by_person) | set(problems)) - set(self.people))]:
-            days = by_person.get(email, {})
-            count = sum(days.values())
-            total += count
-            person = self.people.get(email)
+            days, person = by_person.get(email, {}), self.people.get(email)
             used = [stats.sent_between(days, *span) for span in stats.periods(today).values()]
-            self.recipient_list.insert("", "end", tags="" if person and person["subscribed"] else "off", values=(
-                email if person else f"{email}  (deleted)", *used, count,
-                "{} of {}".format(*opened[email]) if email in opened else "-", problems.get(email, 0),
-                f"{last[email]:%Y-%m-%d %H:%M}" if email in last else "-",
-                f"{coming[email]:%Y-%m-%d %H:%M}" if email in coming else "-"))
+            self.recipient_rows.append({
+                "account": email, "name": person["name"] if person else "", "person": person,
+                "linked": person["account"] if person else last_account.get(email, ""),
+                **dict(zip(("today", "week", "month"), used)), "total": sum(days.values()),
+                "opened": opened.get(email), "problems": problems.get(email, 0),
+                "last": last.get(email), "next": coming.get(email)})
+        self.show_analyze_groups()
+        self.show_recipient_rows()
+
+    def show_analyze_groups(self):
+        """List the accounts with their number of recipients, and keep the chosen one."""
+        linked = [row["linked"] for row in self.recipient_rows]
+        self.analyze_groups = {f"All accounts ({len(linked)})": None}
+        for name in [*self.accounts, *sorted(set(linked) - set(self.accounts) - {""})]:  # also deleted accounts
+            self.analyze_groups[f"{name} ({linked.count(name)})"] = name
+        if "" in linked:
+            self.analyze_groups[f"No account ({linked.count('')})"] = ""
+        if self.analyze_group not in self.analyze_groups.values():
+            self.analyze_group = None
+        self.analyze_box.config(values=list(self.analyze_groups))
+        self.analyze_box.set(next(text for text, name in self.analyze_groups.items() if name == self.analyze_group))
+
+    def pick_analyze_group(self, _event=None):
+        self.analyze_group = self.analyze_groups[self.analyze_box.get()]
+        self.show_recipient_rows()
+
+    def sort_recipients(self, column):
+        """A click on a title sorts by it, and the next click turns the order around."""
+        old, backwards = self.recipient_sort
+        # Numbers and past dates start with the highest, names and the next notice with the first
+        self.recipient_sort = column, not backwards if column == old else column not in ("account", "linked", "next")
+        self.show_recipient_rows()
+
+    def show_recipient_rows(self):
+        """Show the rows that fit the chosen account and the search, in the chosen order."""
+        rows = [row for row in self.recipient_rows if self.analyze_group in (None, row["linked"])
+                and fits(self.search.get(), row["account"], row["name"])]
+        column, backwards = self.recipient_sort
+        if column:
+            empty = [row for row in rows if row[column] in (None, "")]  # always at the end
+            full = [row for row in rows if row[column] not in (None, "")]
+            full.sort(key=lambda row: row[column].casefold() if isinstance(row[column], str) else row[column],
+                      reverse=backwards)
+            rows = full + empty
+        table = self.recipient_list
+        for name, title in self.recipient_titles.items():
+            table.heading(name, text=title + (("  \u25bc" if backwards else "  \u25b2") if name == column else ""))
+        top = table.yview()[0]
+        table.delete(*table.get_children())
+        for row in rows:
+            person = row["person"]
+            table.insert("", "end", tags="" if person and person["subscribed"] else "off", values=(
+                row["account"] if person else f"{row['account']}  (deleted)", row["linked"] or "-",
+                row["today"], row["week"], row["month"], row["total"],
+                "{} of {}".format(*row["opened"]) if row["opened"] else "-", row["problems"],
+                *(f"{row[when]:%Y-%m-%d %H:%M}" if row[when] else "-" for when in ("last", "next"))))
+        table.yview_moveto(top)
+        self.show_recipient_note(rows)
+
+    def show_recipient_note(self, rows):
+        shown = "" if len(rows) == len(self.recipient_rows) else f"Showing {len(rows)} of {len(self.recipient_rows)} recipients. "
         stopped = "Daily sending is paused after a problem. " if self.daily_paused else ""
         notes = "\n".join(f"{name or 'No account'}: {reason}" for name, reason in self.blocked().items())
-        self.recipient_note.config(text=f"{total} notices accepted by SendGrid in total. Times are on this PC's clock.\n"
+        self.recipient_note.config(text=f"{shown}{sum(row['total'] for row in rows)} notices accepted by SendGrid in total. "
+                                   "Times are on this PC's clock.\n"
                                    + (f"{stopped}{self.daily_problem() or notes}".strip()
                                       or "Daily notices are sent only while this app is open.")
                                    + "\nOpened: only for messages sent since this was added. It is not exact, because some email "
